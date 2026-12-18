@@ -53,101 +53,30 @@ before a single token was spent.
 
 ## Architecture
 
-```mermaid
-flowchart TB
-    subgraph GH["GitHub"]
-        PR["Pull request<br/>opened · synchronize · reopened"]
-        API["REST API v3"]
-        REV["Review + inline comments"]
-    end
+### Main workflow — pull request review
 
-    subgraph N8N["Self-hosted n8n · Docker"]
-        direction TB
-        WH["① Webhook<br/><i>rawBody</i>"]
-        SIG["② Verify HMAC-SHA256<br/>+ action / repo / draft gates"]
-        ACK["③ Respond 202<br/><i>inside GitHub's 10s budget</i>"]
-        FETCH["④ GET /pulls/:n/files<br/><i>paginated, retried</i>"]
-        FILT["⑤ Deterministic filter<br/>lockfiles · binaries · dist<br/>+ rebuild diff line numbers"]
-        LOOP{{"⑥ Loop: 1 file / iteration"}}
-        REQ["⑦ Build Gemini request<br/><i>schema-constrained output</i>"]
-        LLM["⑧ LLM call<br/><i>5 retries · schema-constrained</i>"]
-        PARSE["⑨ Parse · validate · coerce<br/><i>never trust generated JSON</i>"]
-        GATE["⑩ Gatekeeper<br/>confidence · dedupe · caps<br/>· line validation · Markdown"]
-        POST["⑪ POST /pulls/:n/reviews"]
-        FALL["⑫ 422 fallback:<br/>summary-only review"]
-        MET["⑬ Metrics row"]
-    end
+![Main workflow: GitHub webhook through signature verification, deterministic file filter, per-file LLM loop, gatekeeper, and review posting](docs/images/workflow-pr-reviewer.png)
 
-    subgraph OBS["Observability"]
-        PGSQL[("Postgres<br/>review.pr_reviews")]
-        ERRW["Error Trigger workflow"]
-        TG["Telegram / Email"]
-    end
+**18 nodes, left to right.** A GitHub webhook arrives, the signature is verified
+and the event gated, GitHub answers within its 10-second budget, the changed
+files are fetched and deterministically filtered, then each surviving file loops
+through the model one at a time. The gatekeeper scores and formats the findings,
+the review is posted (with a summary-only fallback on the error output), and
+metrics land in Postgres.
 
-    PR -->|"webhook + X-Hub-Signature-256"| WH --> SIG --> ACK --> FETCH
-    API -.->|"changed files + patches"| FETCH
-    FETCH --> FILT --> LOOP
-    LOOP -->|"next file"| REQ --> LLM --> PARSE --> LOOP
-    LOOP -->|"all files done"| GATE --> POST --> REV
-    POST -->|"error output"| FALL --> REV
-    POST --> MET --> PGSQL
-    FALL --> MET
+Only **LLM Review File** is probabilistic. Every other node is plain,
+testable JavaScript.
 
-    N8N -.->|"any unhandled failure"| ERRW --> TG
-    ERRW --> PGSQL
+### Error-handler workflow — global failure alerting
 
-    classDef det fill:#dbeafe,stroke:#1e40af,stroke-width:2px,color:#1e3a8a
-    classDef prob fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#78350f
-    class SIG,FILT,PARSE,GATE det
-    class LLM prob
-```
+![Error handler: Error Trigger into a formatter, fanning out to Telegram, email and Postgres](docs/images/workflow-error-handler.png)
 
-**Blue nodes are deterministic code. Only the amber node is probabilistic.**
-That is the whole design thesis: the model is a single, replaceable, tightly
-boxed component inside a pipeline that is otherwise plain, testable JavaScript.
+Attached as the error workflow for the main pipeline, so any unhandled failure
+is formatted once and fanned out to three independent branches: Telegram, email
+(shipped deactivated until you add an SMTP credential) and a `review.error_log`
+row. Each delivery node continues on error — a dead SMTP server must not silence
+the Telegram alert.
 
-<details>
-<summary>ASCII version of the same flow</summary>
-
-```
-  GitHub PR event
-        |
-        v
-  [1] Webhook (rawBody) ............... exact signed bytes preserved
-        |
-  [2] Verify HMAC-SHA256 ............. constant-time compare; 401 on mismatch
-        |                              action / repo / draft / bot gates
-        +--> not reviewable ---------> [respond 202, stop]
-        |
-  [3] Respond 202 .................... answer inside GitHub's 10s budget
-        |
-  [4] GET /repos/{o}/{r}/pulls/{n}/files   (paginated, 3x retry)
-        |
-  [5] Deterministic filter ........... drop lockfiles / binaries / dist /
-        |                              generated / deleted / oversized
-        |                              rank by risk, cap the batch
-        |                              rebuild NEW-file line numbers -> validLines
-        |
-        +--> nothing to review ------> [10]
-        |
-  [6] for each file (batch size 1):
-        |     [7] build Gemini request       <- schema-constrained
-        |     [8] POST to the model          (5 retries, 120s timeout)
-        |     [9] parse + validate + coerce  (degrades, never throws)
-        |
-  [10] Gatekeeper .................... confidence floor, dedupe, per-file cap,
-        |                              inline cap, line validation, Markdown
-        |
-  [11] POST /pulls/{n}/reviews ....... inline comments + summary
-        |         \
-        |          \--(422)--> [12] summary-only review
-        |
-  [13] INSERT review.pr_reviews ...... repo, PR, tokens, latency, findings
-
-  any unhandled failure anywhere --> Error Trigger workflow --> Telegram/Email
-                                                             --> review.error_log
-```
-</details>
 
 ---
 
@@ -158,6 +87,7 @@ boxed component inside a pipeline that is otherwise plain, testable JavaScript.
 ├── docker-compose.yml                  # n8n + Postgres + tunnel + importer
 ├── .env.example                        # every knob, documented
 ├── db/init/01_schema.sql               # metrics schema, indexes, reporting views
+├── docs/images/                        # workflow canvas screenshots
 ├── prompts/
 │   ├── system-prompt.md                # the reviewer contract  (deliverable 3)
 │   └── review.schema.json              # strict output schema    (deliverable 3)
