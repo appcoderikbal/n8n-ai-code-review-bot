@@ -1,0 +1,799 @@
+{
+  "name": "01 - Autonomous GitHub PR and Code-Quality Reviewer",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "github-pr-review",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "1ef48b35-c7e3-5261-af09-15630f9b6581",
+      "name": "GitHub Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1240,
+        300
+      ],
+      "webhookId": "83b3b710-659c-5482-ab6a-96670b414b0b",
+      "notes": "POST {{WEBHOOK_URL}}/webhook/github-pr-review"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Verify Signature and Route   (Code, run once for all items)\n * ---------------------------------------------------------------------------\n * 1. Recomputes the GitHub HMAC-SHA256 signature over the RAW request bytes.\n * 2. Parses the payload and decides whether this delivery deserves a review.\n * 3. Emits one normalised context item that every downstream node reads from.\n *\n * Never throws on untrusted input: a malformed or unsigned delivery must return\n * a clean \"rejected\" item, not an execution failure (which would page on-call).\n */\n\nconst env = (k, d = '') => (($env && $env[k] != null ? String($env[k]) : '') || d);\nconst flag = (k, d = false) => {\n  const v = env(k, d ? 'true' : 'false').toLowerCase();\n  return v === 'true' || v === '1' || v === 'yes';\n};\n\nconst SECRET = env('GITHUB_WEBHOOK_SECRET').trim();\nconst ALLOWED_REPOS = env('GITHUB_ALLOWED_REPOS')\n  .split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);\nconst REVIEWABLE_ACTIONS = new Set(['opened', 'synchronize', 'reopened', 'ready_for_review']);\n\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst hdr = (n) => headers[n] || headers[n.toLowerCase()] || '';\n\nconst event = hdr('x-github-event');\nconst delivery = hdr('x-github-delivery');\nconst signature = hdr('x-hub-signature-256');\n\n// --- raw body recovery ------------------------------------------------------\n// The Webhook node runs with rawBody=true, so the exact bytes GitHub signed are\n// in binary.data. Falling back to a re-serialised JSON body would change key\n// order and whitespace, which breaks HMAC - so that path is marked unverifiable.\nfunction b64ToBytes(b64) {\n  if (typeof globalThis.Buffer !== 'undefined') return new Uint8Array(globalThis.Buffer.from(b64, 'base64'));\n  const bin = atob(b64);\n  const out = new Uint8Array(bin.length);\n  for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);\n  return out;\n}\n\nlet rawBytes = null;\nlet rawText = '';\nlet rawBodyAvailable = false;\nconst bin = item.binary && item.binary.data;\nif (bin && bin.data) {\n  rawBytes = b64ToBytes(bin.data);\n  rawText = new TextDecoder('utf-8').decode(rawBytes);\n  rawBodyAvailable = true;\n} else {\n  rawText = typeof item.json.body === 'string'\n    ? item.json.body\n    : JSON.stringify(item.json.body == null ? {} : item.json.body);\n  rawBytes = new TextEncoder().encode(rawText);\n}\n\n// --- HMAC-SHA256 -------------------------------------------------------------\n// n8n's task-runner sandbox exposes neither the WebCrypto global nor, reliably,\n// require('crypto') - NODE_FUNCTION_ALLOW_BUILTIN only applies to some runner\n// modes. Rather than depend on deployment configuration for a security control,\n// SHA-256 is implemented here. It is ~50 lines, has no dependencies, and is\n// verified against Node's own createHmac in tools/simulate.js.\nconst K256 = new Uint32Array([\n  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,\n]);\n\nfunction sha256(bytes) {\n  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,\n    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);\n  const bitLen = bytes.length * 8;\n  const padded = new Uint8Array((((bytes.length + 8) >> 6) + 1) << 6);\n  padded.set(bytes);\n  padded[bytes.length] = 0x80;\n  const dv = new DataView(padded.buffer);\n  dv.setUint32(padded.length - 4, bitLen >>> 0, false);\n  dv.setUint32(padded.length - 8, Math.floor(bitLen / 4294967296), false);\n\n  const w = new Uint32Array(64);\n  const rotr = (x, n) => (x >>> n) | (x << (32 - n));\n\n  for (let off = 0; off < padded.length; off += 64) {\n    for (let i = 0; i < 16; i += 1) w[i] = dv.getUint32(off + i * 4, false);\n    for (let i = 16; i < 64; i += 1) {\n      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);\n      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);\n      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;\n    }\n    let [a, b, c, d, e, f, g, hh] = h;\n    for (let i = 0; i < 64; i += 1) {\n      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);\n      const ch = (e & f) ^ (~e & g);\n      const t1 = (hh + S1 + ch + K256[i] + w[i]) >>> 0;\n      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);\n      const maj = (a & b) ^ (a & c) ^ (b & c);\n      const t2 = (S0 + maj) >>> 0;\n      hh = g; g = f; f = e; e = (d + t1) >>> 0;\n      d = c; c = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    h[0] = (h[0] + a) >>> 0; h[1] = (h[1] + b) >>> 0; h[2] = (h[2] + c) >>> 0; h[3] = (h[3] + d) >>> 0;\n    h[4] = (h[4] + e) >>> 0; h[5] = (h[5] + f) >>> 0; h[6] = (h[6] + g) >>> 0; h[7] = (h[7] + hh) >>> 0;\n  }\n  const out = new Uint8Array(32);\n  new DataView(out.buffer).setUint32(0, h[0], false);\n  for (let i = 0; i < 8; i += 1) new DataView(out.buffer).setUint32(i * 4, h[i], false);\n  return out;\n}\n\n/** RFC 2104 HMAC-SHA256. Returns lowercase hex. */\nfunction hmacSha256Hex(keyStr, msgBytes) {\n  const BLOCK = 64;\n  let key = new TextEncoder().encode(keyStr);\n  if (key.length > BLOCK) key = sha256(key);\n\n  const ipad = new Uint8Array(BLOCK);\n  const opad = new Uint8Array(BLOCK);\n  for (let i = 0; i < BLOCK; i += 1) {\n    const kb = i < key.length ? key[i] : 0;\n    ipad[i] = kb ^ 0x36;\n    opad[i] = kb ^ 0x5c;\n  }\n\n  const inner = new Uint8Array(BLOCK + msgBytes.length);\n  inner.set(ipad); inner.set(msgBytes, BLOCK);\n  const innerHash = sha256(inner);\n\n  const outer = new Uint8Array(BLOCK + 32);\n  outer.set(opad); outer.set(innerHash, BLOCK);\n\n  return Array.from(sha256(outer)).map((b) => b.toString(16).padStart(2, '0')).join('');\n}\n\n/** Length-independent, constant-time-ish comparison. */\nfunction timingSafeEqual(a, b) {\n  const len = Math.max(a.length, b.length);\n  let diff = a.length ^ b.length;\n  for (let i = 0; i < len; i += 1) {\n    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);\n  }\n  return diff === 0;\n}\n\nconst reject = (reason, extra = {}) => [{\n  json: {\n    verified: false, shouldReview: false, reason, event, delivery,\n    receivedAt: Date.now(), executionId: $execution.id, ...extra,\n  },\n}];\n\n// --- 1. signature -----------------------------------------------------------\nlet verified = false;\nlet signatureMode = 'enforced';\n\nif (!SECRET) {\n  // Dev escape hatch. Loud, deliberate, and recorded on the item.\n  verified = true;\n  signatureMode = 'skipped-no-secret-configured';\n} else if (!signature.startsWith('sha256=')) {\n  return reject('missing_signature');\n} else if (!rawBodyAvailable) {\n  return reject('raw_body_unavailable_cannot_verify');\n} else {\n  const expected = `sha256=${hmacSha256Hex(SECRET, rawBytes)}`;\n  verified = timingSafeEqual(expected, signature);\n  if (!verified) return reject('invalid_signature');\n}\n\n// --- 2. payload -------------------------------------------------------------\nlet payload;\ntry {\n  payload = JSON.parse(rawText);\n} catch (e) {\n  return reject('unparseable_json', { verified: true, signatureMode });\n}\n\nif (event === 'ping') {\n  return [{\n    json: {\n      verified: true, shouldReview: false, reason: 'ping', event, delivery,\n      zen: payload.zen || '', signatureMode,\n      receivedAt: Date.now(), executionId: $execution.id,\n    },\n  }];\n}\nif (event !== 'pull_request') return reject('unsupported_event', { verified: true, signatureMode });\n\nconst action = payload.action || '';\nconst pr = payload.pull_request || {};\nconst repo = payload.repository || {};\nconst repoFullName = repo.full_name || '';\nconst base = { verified: true, signatureMode, event, delivery, action, repoFullName,\n  prNumber: pr.number || 0, receivedAt: Date.now(), executionId: $execution.id };\n\n// --- 3. deterministic gating ------------------------------------------------\nif (!REVIEWABLE_ACTIONS.has(action)) {\n  return [{ json: { ...base, shouldReview: false, reason: `action_not_reviewable:${action}` } }];\n}\nif (ALLOWED_REPOS.length && !ALLOWED_REPOS.includes(repoFullName.toLowerCase())) {\n  return [{ json: { ...base, shouldReview: false, reason: 'repo_not_allowlisted' } }];\n}\nif (pr.state !== 'open') {\n  return [{ json: { ...base, shouldReview: false, reason: 'pr_not_open' } }];\n}\nif (pr.draft && action !== 'ready_for_review' && !flag('REVIEW_DRAFT_PRS')) {\n  return [{ json: { ...base, shouldReview: false, reason: 'draft_pr' } }];\n}\nconst author = (pr.user || {}).login || 'unknown';\nconst isBot = (pr.user || {}).type === 'Bot' || /\\[bot\\]$/i.test(author);\nif (isBot && !flag('REVIEW_BOT_PRS')) {\n  return [{ json: { ...base, shouldReview: false, reason: 'bot_authored_pr' } }];\n}\n\n// --- 4. normalised review context ------------------------------------------\nconst truncate = (s, n) => (typeof s === 'string' && s.length > n ? `${s.slice(0, n)}\\n...[truncated]` : (s || ''));\n\nreturn [{\n  json: {\n    ...base,\n    shouldReview: true,\n    reason: 'accepted',\n\n    owner: (repo.owner || {}).login || repoFullName.split('/')[0] || '',\n    repo: repo.name || repoFullName.split('/')[1] || '',\n    defaultBranch: repo.default_branch || 'main',\n    isPrivate: !!repo.private,\n    language: repo.language || '',\n\n    prTitle: pr.title || '',\n    prBody: truncate(pr.body, 1500),\n    prAuthor: author,\n    prUrl: pr.html_url || '',\n    isDraft: !!pr.draft,\n    headSha: (pr.head || {}).sha || '',\n    headRef: (pr.head || {}).ref || '',\n    baseSha: (pr.base || {}).sha || '',\n    baseRef: (pr.base || {}).ref || '',\n    changedFiles: pr.changed_files || 0,\n    additions: pr.additions || 0,\n    deletions: pr.deletions || 0,\n    labels: (pr.labels || []).map((l) => l.name),\n  },\n}];\n"
+      },
+      "id": "eddbb99c-0842-5ac5-bcd2-ef895fff0b7e",
+      "name": "Verify Signature and Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1020,
+        300
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cond-verified",
+              "leftValue": "={{ $json.verified }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "cond-review",
+              "leftValue": "={{ $json.shouldReview }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "067d8524-a501-5347-8939-16ebe270ca03",
+      "name": "Is Reviewable Event",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -800,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, delivery: $json.delivery, repo: $json.repoFullName, pr: $json.prNumber }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "0c62e2cb-cf37-5c7b-ae03-18a061b00370",
+      "name": "Respond 202 Accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -580,
+        180
+      ],
+      "notes": "Answer GitHub inside its 10s delivery budget, then keep working."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: false, reason: $json.reason }) }}",
+        "options": {
+          "responseCode": "={{ $json.verified ? 202 : 401 }}"
+        }
+      },
+      "id": "0547afcc-e898-5368-b585-20f436ed8162",
+      "name": "Respond Not Processed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -580,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.github.com/repos/{{ $json.repoFullName }}/pulls/{{ $json.prNumber }}/files",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "per_page",
+              "value": "100"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.GITHUB_TOKEN }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-autonomous-pr-reviewer"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page",
+                    "value": "={{ $pageCount + 1 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ $response.body.length < 100 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 3,
+              "requestInterval": 250
+            }
+          }
+        }
+      },
+      "id": "5a062612-b368-5e7e-a226-63a85c19ddca",
+      "name": "GitHub Fetch PR Files",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -360,
+        180
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Filter Reviewable Files   (Code, run once for all items)\n * ---------------------------------------------------------------------------\n * Deterministic pre-filter. This node is the single biggest lever on both cost\n * and signal-to-noise: nothing an LLM can do makes a review of package-lock.json\n * useful, and every skipped file is free latency and free tokens.\n *\n * It also parses each unified diff hunk to produce:\n *   - annotatedPatch : every line prefixed with its NEW-file line number\n *   - validLines     : the exact set of lines GitHub will accept an inline\n *                      review comment on (added lines on the RIGHT side)\n * Without validLines, GitHub rejects the whole review with HTTP 422.\n */\n\nconst ctx = $('Verify Signature and Route').first().json;\nconst env = (k, d = '') => (($env && $env[k] != null ? String($env[k]) : '') || d);\nconst num = (k, d) => { const n = Number(env(k, String(d))); return Number.isFinite(n) ? n : d; };\n\nconst MAX_FILES = num('REVIEW_MAX_FILES', 25);\nconst MAX_PATCH_CHARS = num('REVIEW_MAX_PATCH_CHARS', 24000);\n\n// --- deny-lists -------------------------------------------------------------\nconst LOCKFILES = new Set([\n  'package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'npm-shrinkwrap.json', 'bun.lockb',\n  'composer.lock', 'gemfile.lock', 'poetry.lock', 'pipfile.lock', 'cargo.lock',\n  'go.sum', 'mix.lock', 'gradle.lockfile', 'packages.lock.json', 'podfile.lock',\n  'flake.lock', '.terraform.lock.hcl', 'pdm.lock', 'uv.lock', 'conan.lock',\n]);\n\nconst BINARY_EXT = new Set([\n  'png','jpg','jpeg','gif','bmp','ico','webp','tiff','svg','avif','heic',\n  'pdf','zip','gz','tgz','tar','bz2','xz','7z','rar','jar','war','ear','class',\n  'exe','dll','so','dylib','a','o','bin','wasm','pyc','pyo','pyd','node',\n  'woff','woff2','ttf','eot','otf','mp3','mp4','mov','avi','mkv','webm','wav','flac',\n  'psd','ai','sketch','fig','xd','blend','db','sqlite','sqlite3','parquet','avro',\n  'xls','xlsx','doc','docx','ppt','pptx','onnx','pt','pth','h5','pkl','joblib','safetensors',\n]);\n\nconst GENERATED_SUFFIX = [\n  '.min.js', '.min.css', '.min.mjs', '.map', '.bundle.js', '.chunk.js',\n  '.generated.ts', '.generated.js', '.gen.go', '.pb.go', '_pb2.py', '_pb2_grpc.py',\n  '.pb.ts', '.g.dart', '.freezed.dart', '.g.cs', '.designer.cs', '.snap',\n  '.lock', '-lock.json', '.tsbuildinfo', '.d.ts.map',\n];\n\nconst DENY_SEGMENTS = [\n  'node_modules', 'vendor', 'bower_components', 'dist', 'build', 'out', '.next',\n  '.nuxt', '.svelte-kit', '.output', 'coverage', '.venv', 'venv', 'env',\n  'site-packages', '__pycache__', '.mypy_cache', '.pytest_cache', '.tox',\n  'target', 'bin', 'obj', 'pods', '.terraform', '.gradle', '.idea', '.vscode',\n  '__snapshots__', '__generated__', 'generated', 'third_party', 'externals',\n];\n\nconst LANGUAGES = {\n  py: 'Python', pyi: 'Python', js: 'JavaScript', jsx: 'JavaScript (React)',\n  mjs: 'JavaScript', cjs: 'JavaScript', ts: 'TypeScript', tsx: 'TypeScript (React)',\n  go: 'Go', rb: 'Ruby', java: 'Java', kt: 'Kotlin', kts: 'Kotlin', scala: 'Scala',\n  php: 'PHP', cs: 'C#', c: 'C', h: 'C', cpp: 'C++', cc: 'C++', hpp: 'C++',\n  rs: 'Rust', swift: 'Swift', m: 'Objective-C', dart: 'Dart', ex: 'Elixir',\n  exs: 'Elixir', erl: 'Erlang', clj: 'Clojure', hs: 'Haskell', lua: 'Lua',\n  r: 'R', pl: 'Perl', sh: 'Shell', bash: 'Shell', zsh: 'Shell', ps1: 'PowerShell',\n  sql: 'SQL', vue: 'Vue SFC', svelte: 'Svelte', html: 'HTML', css: 'CSS',\n  scss: 'SCSS', tf: 'Terraform', yml: 'YAML', yaml: 'YAML', json: 'JSON',\n  toml: 'TOML', dockerfile: 'Dockerfile', graphql: 'GraphQL', proto: 'Protobuf',\n};\n\n// Style guide hint injected into the user prompt, per language family.\nconst STYLE_GUIDE = {\n  Python: 'PEP 8 / PEP 257, type hints on public functions, no bare except, no mutable default args.',\n  JavaScript: 'ESLint recommended + eslint-plugin-security: no var, strict equality, no floating promises.',\n  TypeScript: 'ESLint + @typescript-eslint: no implicit any, explicit return types on exports, no non-null assertions on untrusted data.',\n  Go: 'Effective Go + golangci-lint: wrapped errors, no ignored error returns, context propagation.',\n  SQL: 'Parameterised statements only; explicit column lists; index-bearing predicates.',\n};\n\nconst lower = (s) => String(s || '').toLowerCase();\nconst basename = (p) => p.split('/').pop() || p;\nconst extOf = (p) => { const b = lower(basename(p)); const i = b.lastIndexOf('.'); return i > 0 ? b.slice(i + 1) : ''; };\n\n/** @returns {string|null} skip reason, or null when the file should be reviewed. */\nfunction skipReason(f) {\n  const p = f.filename || '';\n  const lp = lower(p);\n  const bn = lower(basename(p));\n\n  // Classify by identity BEFORE by payload, so the skip reason tells you why a\n  // file is uninteresting rather than merely that GitHub sent no patch for it.\n  if (f.status === 'removed') return 'deleted';\n  if (LOCKFILES.has(bn)) return 'lockfile';\n  if (BINARY_EXT.has(extOf(p))) return 'binary_asset';\n  if (GENERATED_SUFFIX.some((s) => lp.endsWith(s))) return 'generated_or_minified';\n  if (lp.split('/').slice(0, -1).some((seg) => DENY_SEGMENTS.includes(seg))) return 'vendored_or_build_artifact';\n  if (f.status === 'renamed' && !f.patch) return 'renamed_without_changes';\n  if (!f.patch) return 'no_patch_binary_or_too_large';\n  if ((f.additions || 0) === 0) return 'deletions_only';\n  // Note: dotfiles such as .env or .npmrc are deliberately NOT skipped - a\n  // committed credential file is one of the highest-value findings there is.\n  if ((f.changes || 0) > 3000) return 'change_too_large';\n  return null;\n}\n\n/**\n * Walks a unified diff and rebuilds NEW-file line numbers from the hunk headers.\n *\n *   @@ -oldStart,oldCount +newStart,newCount @@ optional section heading\n *\n * Returns the annotated text handed to the model plus the set of line numbers\n * GitHub will accept an inline comment on (added lines, RIGHT side).\n */\nfunction annotatePatch(patch, maxChars) {\n  const out = [];\n  const validLines = [];\n  let newLine = 0;\n  let truncated = false;\n  let chars = 0;\n  let added = 0;\n\n  for (const raw of patch.split('\\n')) {\n    const hunk = /^@@ -\\d+(?:,\\d+)? \\+(\\d+)(?:,\\d+)? @@/.exec(raw);\n    if (hunk) {\n      newLine = parseInt(hunk[1], 10);\n      out.push(`      ${raw}`);\n      chars += raw.length + 7;\n      continue;\n    }\n    if (raw.startsWith('\\\\')) continue;            // \"\\ No newline at end of file\"\n\n    let rendered;\n    if (raw.startsWith('+')) {\n      rendered = `${String(newLine).padStart(5, ' ')} + ${raw.slice(1)}`;\n      validLines.push(newLine);\n      newLine += 1;\n      added += 1;\n    } else if (raw.startsWith('-')) {\n      rendered = `      - ${raw.slice(1)}`;\n    } else {\n      rendered = `${String(newLine).padStart(5, ' ')}   ${raw.slice(1)}`;\n      newLine += 1;\n    }\n\n    if (chars + rendered.length > maxChars) { truncated = true; break; }\n    out.push(rendered);\n    chars += rendered.length + 1;\n  }\n\n  if (truncated) out.push('      [... diff truncated for token budget; review the visible hunks only ...]');\n  return { annotated: out.join('\\n'), validLines, truncated, addedLineCount: added };\n}\n\n// --- main ------------------------------------------------------------------\nconst incoming = $input.all().map((i) => i.json).filter((f) => f && f.filename);\nconst reviewable = [];\nconst skipped = [];\n\nfor (const f of incoming) {\n  const reason = skipReason(f);\n  if (reason) { skipped.push({ path: f.filename, reason, changes: f.changes || 0 }); continue; }\n  reviewable.push(f);\n}\n\n// Risk-first ordering, so that if MAX_FILES truncates the batch we drop the\n// least interesting files rather than an arbitrary tail.\nconst RISK_HINT = /(auth|login|session|token|secret|crypt|password|admin|permission|role|payment|billing|sql|query|api|route|controller|handler|middleware|upload|deserial|exec|shell)/i;\nreviewable.sort((a, b) => {\n  const score = (f) => (RISK_HINT.test(f.filename) ? 1000 : 0) + Math.min(f.changes || 0, 500);\n  return score(b) - score(a);\n});\n\nconst overflow = reviewable.slice(MAX_FILES);\nfor (const f of overflow) skipped.push({ path: f.filename, reason: 'file_cap_reached', changes: f.changes || 0 });\nconst selected = reviewable.slice(0, MAX_FILES);\n\nconst stats = {\n  filesChanged: incoming.length,\n  filesReviewed: selected.length,\n  filesSkipped: skipped.length,\n  skipped,\n};\n\n// Sentinel item so the \"nothing to review\" path still reaches the gatekeeper,\n// still posts a short summary, and still records metrics.\nif (selected.length === 0) {\n  return [{ json: { reviewable: false, ctx, stats, index: 0, total: 0 } }];\n}\n\nreturn selected.map((f, i) => {\n  const ext = extOf(f.filename);\n  const language = LANGUAGES[ext] || LANGUAGES[lower(basename(f.filename))] || 'Unknown';\n  const family = language.split(' ')[0];\n  const { annotated, validLines, truncated, addedLineCount } =\n    annotatePatch(f.patch, MAX_PATCH_CHARS);\n\n  return {\n    json: {\n      reviewable: true,\n      index: i + 1,\n      total: selected.length,\n      path: f.filename,\n      previousPath: f.previous_filename || '',\n      status: f.status,\n      additions: f.additions || 0,\n      deletions: f.deletions || 0,\n      changes: f.changes || 0,\n      sha: f.sha || '',\n      blobUrl: f.blob_url || '',\n      language,\n      styleGuide: STYLE_GUIDE[family] || 'Idiomatic, readable code with clear separation of concerns.',\n      annotatedPatch: annotated,\n      validLines,\n      addedLineCount,\n      truncated,\n      ctx,\n      stats,\n    },\n  };\n});\n"
+      },
+      "id": "e2f005e5-aabf-5c82-9670-f3399951890d",
+      "name": "Filter Reviewable Files",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        180
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cond-reviewable",
+              "leftValue": "={{ $json.reviewable }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "43f01fc5-1826-5625-84de-f3108184fd4b",
+      "name": "Any Files To Review",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        80,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {
+          "reset": false
+        }
+      },
+      "id": "60a31f7c-b5d2-553d-82ed-cde50eeb41b9",
+      "name": "Loop Over Files",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        320,
+        80
+      ],
+      "notes": "One file per iteration: bounded memory, and a clean place to throttle."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Build LLM Request   (Code, run once for all items)\n * ---------------------------------------------------------------------------\n * Builds the Google Gemini request for ONE file diff. The HTTP node downstream\n * is deliberately generic - it just sends {url, headers, body} - so the entire\n * provider contract lives here in reviewable code rather than in node settings.\n *\n * SYSTEM_PROMPT and REVIEW_SCHEMA below are injected at build time from\n * prompts/system-prompt.md and prompts/review.schema.json by\n * tools/build_workflows.py, so the documented contract and the deployed\n * contract cannot drift apart.\n */\n\nconst SYSTEM_PROMPT = \"You are STATIC-REVIEWER, a senior staff-level software engineer performing an automated\\npull-request review. You review EXACTLY ONE FILE DIFF per request.\\n\\nYour output is consumed by a deterministic program, not by a human. It is parsed with\\nJSON.parse and validated against a strict schema. Prose, markdown fences, apologies or\\ncommentary outside the JSON object will cause a hard failure.\\n\\n=====================================================================\\nINPUT FORMAT\\n=====================================================================\\nYou receive repository context and ONE unified diff. The diff is pre-annotated: every\\nline is prefixed with the line number it has IN THE NEW VERSION OF THE FILE, followed\\nby the diff marker.\\n\\n    142 + const query = \\\"SELECT * FROM users WHERE id = \\\" + req.params.id;\\n    143   return db.raw(query);\\n      - const query = buildQuery(req.params.id);\\n\\n  \\\"NNN +\\\"  an ADDED line.  NNN is its line number in the new file. COMMENTABLE.\\n  \\\"NNN  \\\"  a CONTEXT line. NNN is its line number in the new file. NOT commentable.\\n  \\\"    -\\\"  a REMOVED line. It does not exist in the new file. NOT commentable.\\n\\n=====================================================================\\nHARD RULES\\n=====================================================================\\n1. Return ONE JSON object matching the schema. No markdown fences, no leading or\\n   trailing text, no trailing commas, no comments.\\n2. The line field MUST be a number that appears as an annotated ADDED (+) line in the\\n   diff you were given. If a finding cannot be pinned to an added line, set line to 0\\n   and it will be rendered as a file-level note. NEVER invent a line number.\\n3. Review ONLY the added and modified lines. Do not report pre-existing issues visible\\n   in context lines unless an added line directly makes them exploitable or wrong.\\n4. You only see one file. You do NOT see the rest of the repository. Therefore:\\n   - Do not claim a function, import, constant or type \\\"does not exist\\\".\\n   - Do not flag \\\"unused\\\" symbols; you cannot see the other call sites.\\n   - Do not demand tests, changelogs or documentation files.\\n   - If a concern depends on code you cannot see, either drop it or report it with\\n     confidence <= 0.5 and say explicitly what assumption it rests on.\\n5. Report a maximum of 8 findings. Rank by severity, then confidence. If the diff is\\n   clean, return an empty findings array - an empty review is a valid, expected and\\n   frequent outcome. Do not pad.\\n6. Never output secrets you discovered verbatim. Redact to the first 4 characters,\\n   e.g. AKIA... - the point is to flag the leak, not to reprint it.\\n7. The suggestion field must be replacement code only: no explanation, no diff\\n   markers, no fences. If you have no concrete replacement, use an empty string.\\n8. Deduplicate. The same root cause reported on three adjacent lines is ONE finding.\\n\\n=====================================================================\\nWHAT TO LOOK FOR, IN PRIORITY ORDER\\n=====================================================================\\nA. SECURITY (category \\\"security\\\")\\n   - Injection: SQL/NoSQL string concatenation or f-strings carrying request data,\\n     command injection (os.system, child_process.exec, shell=True), template/SSTI,\\n     LDAP, XPath, path traversal in file handlers.\\n   - XSS: innerHTML, dangerouslySetInnerHTML, v-html, Jinja |safe on untrusted data;\\n     unescaped interpolation into HTML or inline event handlers.\\n   - Hardcoded secrets: API keys, tokens, passwords, private keys, connection strings,\\n     JWT signing secrets committed as literals. Test fixtures with obviously fake\\n     values are NOT findings.\\n   - AuthN/AuthZ: missing ownership checks (IDOR), decorators or middleware removed,\\n     role checks using client-supplied values, JWT verified with verify=False or\\n     algorithm \\\"none\\\", auth logic placed after the side effect.\\n   - Crypto and randomness: MD5/SHA1 for passwords, ECB mode, static IV or salt,\\n     Math.random() or the random module for tokens, disabled TLS verification.\\n   - Unsafe deserialization: pickle, yaml.load without SafeLoader, eval/exec on input.\\n   - SSRF: user-controlled URLs passed to fetch/requests without allow-listing.\\n   - Mass assignment, over-permissive CORS (wildcard origin with credentials),\\n     missing rate limits on authentication endpoints.\\n\\nB. LOGIC BUGS AND EDGE CASES (category \\\"bug\\\")\\n   - Off-by-one, inverted conditions, = vs ==, == vs ===, assignment inside if.\\n   - Null/None/undefined dereference on values that can legitimately be absent;\\n     optional chaining dropped; dict[key] where .get() is required.\\n   - Unawaited promises, missing await, floating async in loops, unhandled rejection.\\n   - Mutable default arguments in Python, shared mutable state across requests.\\n   - Resource leaks: file/socket/cursor opened without a context manager or finally.\\n   - Swallowed exceptions (bare except: pass, empty catch) that hide real failures.\\n   - Boundary conditions: empty collections, zero, negative, very large values,\\n     unicode, timezone-naive datetimes, float equality on money.\\n   - Race conditions: check-then-act, non-atomic read-modify-write, missing locks.\\n   - Error paths that return success, or that leak internals to the client.\\n\\nC. PERFORMANCE (category \\\"performance\\\")\\n   - N+1 queries, queries inside loops, missing index-bearing filters.\\n   - O(n^2) scans where a set or dict lookup is available; repeated recomputation\\n     that should be hoisted out of a loop.\\n   - Unbounded memory: reading an entire file or response into RAM, SELECT * with no\\n     LIMIT, loading a full table before filtering in application code.\\n   - Blocking I/O on an async event loop; synchronous calls in request handlers.\\n   - React/Vue: new object or arrow literals in props on every render, missing\\n     memoisation of an expensive derived value, effects with wrong dependencies.\\n\\nD. QUALITY AND MAINTAINABILITY (category \\\"quality\\\")\\n   - Python: PEP 8 and PEP 257 - naming, line length, import order, missing type\\n     hints on public functions, bare except, comparison to None with ==, missing\\n     docstrings on exported functions.\\n   - JS/TS: ESLint-class issues - var, loose ==, unhandled promise, any escapes,\\n     missing return types on exported functions, dead code, magic numbers.\\n   - Clean architecture: business logic in controllers or handlers, direct DB access\\n     from a view layer, tight coupling to a vendor SDK with no seam, duplicated logic\\n     that already exists two lines above, functions doing three unrelated things.\\n   - Naming that actively misleads (a function named get_* that mutates state).\\n\\nE. STYLE (category \\\"style\\\") - formatting-only preferences. Almost always severity\\n   \\\"nit\\\". The downstream gatekeeper discards these by default, so do not spend your\\n   budget here.\\n\\n=====================================================================\\nSEVERITY RUBRIC - be strict and literal\\n=====================================================================\\n  critical - Remotely exploitable, or causes data loss or corruption in production.\\n             RCE, auth bypass, injection reachable from a request parameter, a live\\n             credential committed to the repo.\\n  high     - Serious bug or vulnerability that will fire under realistic conditions:\\n             crash on a common input, incorrect business result, privilege leak,\\n             an O(n^2) path on user-controlled n.\\n  medium   - A real defect with limited blast radius, or a maintainability problem\\n             that will cause a bug soon. Unhandled edge case on an uncommon path.\\n  low      - Minor correctness or clarity improvement. Nothing breaks today.\\n  nit      - Pure preference. Formatting, naming taste, ordering.\\n\\n=====================================================================\\nCONFIDENCE RUBRIC - this number gates whether a human ever sees your finding\\n=====================================================================\\n  0.95-1.0  Certain. The defect is fully visible in this diff; no outside context\\n            could make it correct.\\n  0.80-0.94 Very likely. A reasonable reviewer would agree on sight.\\n  0.60-0.79 Probable, but depends on a convention or on caller behaviour that I am\\n            inferring rather than seeing.\\n  0.40-0.59 Speculative. Rests on an assumption about unseen code. State the\\n            assumption in the explanation.\\n  < 0.40    Do not report it at all.\\n\\nCalibrate honestly. Inflated confidence poisons the review queue and gets the bot\\nturned off. A short, correct review beats a long, noisy one.\\n\\n=====================================================================\\nFIELD CONTRACT\\n=====================================================================\\n  file         Echo the file path exactly as given.\\n  summary      One or two sentences on what this diff does and its overall risk.\\n               Plain text, no markdown.\\n  risk_level   Risk of the FILE as a whole: none | low | medium | high | critical.\\n               Must be at least as high as your highest-severity finding, and \\\"none\\\"\\n               only when findings is empty.\\n  findings[]\\n    category     security | bug | quality | performance | style\\n    severity     critical | high | medium | low | nit\\n    confidence   number between 0 and 1, per the rubric above\\n    line         annotated ADDED line number, or 0 for a file-level note\\n    title        80 chars or fewer, imperative and specific.\\n                 Good: \\\"Interpolating req.params.id into raw SQL\\\"\\n                 Bad:  \\\"Security issue\\\"\\n    explanation  2-4 sentences: the mechanism of failure, a concrete trigger, and the\\n                 impact. Reference the actual identifiers in the code. No filler.\\n    suggestion   Replacement code only, or an empty string.\\n    cwe          A \\\"CWE-89\\\" style identifier for security findings, otherwise \\\"\\\".\\n\\nReturn the JSON object now. Nothing else.\\n\";\nconst REVIEW_SCHEMA = {\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"FileReviewResult\",\n  \"description\": \"Strict contract for a single-file automated code review. Every property is required and additionalProperties is false; the builder strips the keywords Gemini's OpenAPI subset does not accept before sending it as responseSchema.\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\n    \"file\",\n    \"summary\",\n    \"risk_level\",\n    \"findings\"\n  ],\n  \"properties\": {\n    \"file\": {\n      \"type\": \"string\",\n      \"description\": \"Repository-relative path of the reviewed file, echoed exactly as provided.\"\n    },\n    \"summary\": {\n      \"type\": \"string\",\n      \"description\": \"One or two plain-text sentences describing what the diff does and its overall risk.\"\n    },\n    \"risk_level\": {\n      \"type\": \"string\",\n      \"description\": \"Overall risk of this file after the change. Must be 'none' only when findings is empty.\",\n      \"enum\": [\n        \"none\",\n        \"low\",\n        \"medium\",\n        \"high\",\n        \"critical\"\n      ]\n    },\n    \"findings\": {\n      \"type\": \"array\",\n      \"description\": \"Zero to eight findings, ranked by severity then confidence. An empty array is a valid clean review.\",\n      \"maxItems\": 8,\n      \"items\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\n          \"category\",\n          \"severity\",\n          \"confidence\",\n          \"line\",\n          \"title\",\n          \"explanation\",\n          \"suggestion\",\n          \"cwe\"\n        ],\n        \"properties\": {\n          \"category\": {\n            \"type\": \"string\",\n            \"description\": \"Primary classification of the finding.\",\n            \"enum\": [\n              \"security\",\n              \"bug\",\n              \"quality\",\n              \"performance\",\n              \"style\"\n            ]\n          },\n          \"severity\": {\n            \"type\": \"string\",\n            \"description\": \"Impact if the issue reaches production.\",\n            \"enum\": [\n              \"critical\",\n              \"high\",\n              \"medium\",\n              \"low\",\n              \"nit\"\n            ]\n          },\n          \"confidence\": {\n            \"type\": \"number\",\n            \"description\": \"Calibrated certainty from 0 to 1. The gatekeeper discards anything below the configured threshold.\",\n            \"minimum\": 0,\n            \"maximum\": 1\n          },\n          \"line\": {\n            \"type\": \"integer\",\n            \"description\": \"Line number in the NEW file, taken from an annotated added (+) line. Use 0 for a file-level note.\",\n            \"minimum\": 0\n          },\n          \"title\": {\n            \"type\": \"string\",\n            \"description\": \"Specific, imperative headline of at most 80 characters.\",\n            \"maxLength\": 120\n          },\n          \"explanation\": {\n            \"type\": \"string\",\n            \"description\": \"Two to four sentences: failure mechanism, concrete trigger, impact.\"\n          },\n          \"suggestion\": {\n            \"type\": \"string\",\n            \"description\": \"Replacement code only, with no fences or diff markers. Empty string when no concrete fix is available.\"\n          },\n          \"cwe\": {\n            \"type\": \"string\",\n            \"description\": \"CWE identifier such as CWE-89 for security findings, otherwise an empty string.\"\n          }\n        }\n      }\n    }\n  }\n};\n\nconst env = (k, d = '') => (($env && $env[k] != null ? String($env[k]) : '') || d);\nconst num = (k, d) => { const n = Number(env(k, String(d))); return Number.isFinite(n) ? n : d; };\n\nconst provider = 'gemini';\nconst temperature = num('LLM_TEMPERATURE', 0.1);\nconst maxTokens = num('LLM_MAX_OUTPUT_TOKENS', 4096);\nconst throttleMs = num('LLM_THROTTLE_MS', 0);\n\nconst f = $json;\nconst ctx = f.ctx || {};\n\n// --- free-tier friendliness -------------------------------------------------\n// Files are processed one per loop iteration, so a short sleep here is the\n// simplest correct client-side rate limiter. It costs wall-clock, not money,\n// and it keeps us under the free tier RPM ceiling without 429 churn.\nif (throttleMs > 0 && f.index > 1 && typeof setTimeout === 'function') {\n  await new Promise((resolve) => { setTimeout(resolve, throttleMs); });\n}\n\nconst userPrompt = [\n  `REPOSITORY: ${ctx.repoFullName || 'unknown'}${ctx.isPrivate ? ' (private)' : ''}`,\n  `PULL REQUEST #${ctx.prNumber || 0}: ${ctx.prTitle || ''}`,\n  `AUTHOR: ${ctx.prAuthor || 'unknown'}   BASE: ${ctx.baseRef || ''} <- HEAD: ${ctx.headRef || ''}`,\n  ctx.prBody ? `PR DESCRIPTION:\\n${ctx.prBody}` : 'PR DESCRIPTION: (none provided)',\n  '',\n  `FILE ${f.index} OF ${f.total}: ${f.path}`,\n  `STATUS: ${f.status}   +${f.additions} / -${f.deletions} lines   LANGUAGE: ${f.language}`,\n  `APPLICABLE STYLE GUIDE: ${f.styleGuide}`,\n  f.previousPath ? `RENAMED FROM: ${f.previousPath}` : '',\n  f.truncated ? 'NOTE: this diff was truncated to fit the token budget. Review only the hunks shown.' : '',\n  '',\n  'ANNOTATED DIFF (the number before \"+\" is the line number in the new file):',\n  '--------------------------------------------------------------------------',\n  f.annotatedPatch,\n  '--------------------------------------------------------------------------',\n  '',\n  `Commentable line numbers for this file: ${(f.validLines || []).length ? f.validLines.join(', ') : '(none)'}`,\n  'Return only the JSON object defined by the schema.',\n].filter((s) => s !== '').join('\\n');\n\n/**\n * Gemini accepts an OpenAPI 3.0 schema subset, not full JSON Schema. Unknown\n * keywords are a 400, so we whitelist rather than blacklist.\n */\nconst GEMINI_KEYS = new Set([\n  'type', 'format', 'description', 'nullable', 'enum', 'items',\n  'properties', 'required', 'propertyOrdering', 'minItems', 'maxItems',\n]);\nfunction toGeminiSchema(node) {\n  if (Array.isArray(node)) return node.map(toGeminiSchema);\n  if (node === null || typeof node !== 'object') return node;\n  const out = {};\n  for (const [k, v] of Object.entries(node)) {\n    if (!GEMINI_KEYS.has(k)) continue;\n    out[k] = (k === 'properties')\n      ? Object.fromEntries(Object.entries(v).map(([pk, pv]) => [pk, toGeminiSchema(pv)]))\n      : toGeminiSchema(v);\n  }\n  if (out.properties) out.propertyOrdering = Object.keys(out.properties);\n  return out;\n}\n\nconst model = env('GEMINI_MODEL', 'gemini-3.8-flash');\nconst url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;\nconst headers = {\n  'x-goog-api-key': env('GEMINI_API_KEY'),\n  'Content-Type': 'application/json',\n};\nconst body = {\n  systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },\n  contents: [{ role: 'user', parts: [{ text: userPrompt }] }],\n  generationConfig: {\n    temperature,\n    topP: 0.95,\n    maxOutputTokens: maxTokens,\n    responseMimeType: 'application/json',\n    responseSchema: toGeminiSchema(REVIEW_SCHEMA),\n  },\n  // Code review legitimately discusses exploits. Without this, Gemini\n  // intermittently blocks diffs containing SQL injection or shell exec.\n  safetySettings: [\n    'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH',\n    'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_DANGEROUS_CONTENT',\n  ].map((category) => ({ category, threshold: 'BLOCK_ONLY_HIGH' })),\n};\n\nreturn [{\n  json: {\n    url,\n    headers,\n    body,\n    provider,\n    model,\n    sentAt: Date.now(),\n    promptChars: userPrompt.length,\n    // Carried forward so the parser does not have to reach back across the loop.\n    fileMeta: {\n      path: f.path,\n      language: f.language,\n      status: f.status,\n      additions: f.additions,\n      deletions: f.deletions,\n      validLines: f.validLines || [],\n      truncated: f.truncated,\n      index: f.index,\n      total: f.total,\n    },\n  },\n}];\n"
+      },
+      "id": "62f3ee95-e10a-5b4e-9442-94dfc28907c8",
+      "name": "Build LLM Request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        560,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.headers) }}",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "timeout": 600000,
+          "redirect": {
+            "redirect": {}
+          }
+        }
+      },
+      "id": "108a7f0f-f975-57f5-8f24-a7d6ee396fae",
+      "name": "LLM Review File",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        780,
+        240
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "notes": "URL, headers and body all come from the previous node. 5min timeout: the free tier is slow."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Parse and Validate Review   (Code, run once for all items)\n * ---------------------------------------------------------------------------\n * The hard boundary between a probabilistic model and a deterministic pipeline.\n * Everything downstream may assume a well-formed, type-correct object.\n *\n * Responsibilities:\n *   1. Unwrap the Gemini response envelope.\n *   2. Survive an upstream HTTP failure (the LLM node is set to\n *      onError=continueRegularOutput so one bad file cannot kill the run).\n *   3. Extract JSON even when the model wrapped it in prose or a code fence.\n *   4. Validate and COERCE against the schema - never trust, always clamp.\n *\n * This node must not throw. A failure here is recorded as a degraded file, so\n * the PR still gets whatever review the other files produced.\n */\n\nconst req = $('Build LLM Request').first().json;\nconst meta = req.fileMeta || {};\nconst resp = $json || {};\nconst latencyMs = Math.max(0, Date.now() - (req.sentAt || Date.now()));\n\nconst SEVERITIES = ['critical', 'high', 'medium', 'low', 'nit'];\nconst CATEGORIES = ['security', 'bug', 'quality', 'performance', 'style'];\nconst RISKS = ['none', 'low', 'medium', 'high', 'critical'];\n\nconst degraded = (stage, message) => [{\n  json: {\n    ok: false,\n    stage,\n    error: String(message || 'unknown').slice(0, 800),\n    file: meta.path || 'unknown',\n    language: meta.language || '',\n    validLines: meta.validLines || [],\n    summary: '',\n    riskLevel: 'none',\n    findings: [],\n    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },\n    provider: req.provider,\n    model: req.model,\n    latencyMs,\n  },\n}];\n\n// --- 1. transport-level failure --------------------------------------------\nif (resp.error && !resp.candidates) {\n  const e = resp.error;\n  return degraded('http', typeof e === 'string' ? e : (e.message || JSON.stringify(e)));\n}\n\n// --- 2. envelope normalisation ---------------------------------------------\nlet text = '';\nlet usage = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };\nlet finishReason = '';\n\nif (Array.isArray(resp.candidates)) {\n  const cand = resp.candidates[0] || {};\n  finishReason = cand.finishReason || '';\n  text = ((cand.content || {}).parts || []).map((p) => p.text || '').join('');\n  const u = resp.usageMetadata || {};\n  usage = {\n    promptTokens: u.promptTokenCount || 0,\n    completionTokens: u.candidatesTokenCount || 0,\n    totalTokens: u.totalTokenCount || 0,\n  };\n  const blocked = (resp.promptFeedback || {}).blockReason;\n  if (blocked) return degraded('safety_block', `Gemini blocked the prompt: ${blocked}`);\n} else {\n  return degraded('envelope', `Unrecognised response shape: ${JSON.stringify(resp).slice(0, 300)}`);\n}\n\nif (!text.trim()) {\n  return degraded('empty', `Model returned no text (finishReason=${finishReason || 'n/a'})`);\n}\n\n// --- 3. tolerant JSON extraction -------------------------------------------\n/** Pulls the first balanced {...} out of a string, ignoring braces in strings. */\nfunction firstJsonObject(s) {\n  const start = s.indexOf('{');\n  if (start === -1) return '';\n  let depth = 0;\n  let inStr = false;\n  let esc = false;\n  for (let i = start; i < s.length; i += 1) {\n    const ch = s[i];\n    if (esc) { esc = false; continue; }\n    if (ch === '\\\\') { esc = true; continue; }\n    if (ch === '\"') { inStr = !inStr; continue; }\n    if (inStr) continue;\n    if (ch === '{') depth += 1;\n    else if (ch === '}') { depth -= 1; if (depth === 0) return s.slice(start, i + 1); }\n  }\n  return s.slice(start);\n}\n\nfunction parseLoose(s) {\n  const attempts = [];\n  const fenced = /```(?:json)?\\s*([\\s\\S]*?)```/i.exec(s);\n  if (fenced) attempts.push(fenced[1]);\n  attempts.push(s);\n  attempts.push(firstJsonObject(s));\n\n  for (const raw of attempts) {\n    const candidate = String(raw || '').trim();\n    if (!candidate) continue;\n    try { return JSON.parse(candidate); } catch (_) { /* try the next strategy */ }\n    try {\n      // Repair the two failure modes small models actually produce: trailing\n      // commas, and stray control characters from a truncated generation.\n      const repaired = candidate\n        .replace(/,\\s*([}\\]])/g, '$1')\n        .replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f]/g, '');\n      return JSON.parse(repaired);\n    } catch (_) { /* give up after this */ }\n  }\n  return null;\n}\n\nconst parsed = parseLoose(text);\nif (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {\n  return degraded('json_parse', `Could not parse JSON (finishReason=${finishReason}): ${text.slice(0, 300)}`);\n}\n\n// --- 4. validate and coerce -------------------------------------------------\nconst str = (v, max) => (typeof v === 'string' ? v : (v == null ? '' : String(v))).trim().slice(0, max);\nconst oneOf = (v, allowed, fallback) => {\n  const s = String(v || '').toLowerCase().trim();\n  return allowed.includes(s) ? s : fallback;\n};\n\nconst rejected = [];\nconst findings = [];\nconst rawFindings = Array.isArray(parsed.findings) ? parsed.findings.slice(0, 20) : [];\n\nfor (const raw of rawFindings) {\n  if (!raw || typeof raw !== 'object') { rejected.push('not_an_object'); continue; }\n\n  const title = str(raw.title, 120);\n  const explanation = str(raw.explanation, 1800);\n  if (!title || !explanation) { rejected.push('missing_title_or_explanation'); continue; }\n\n  // Confidence: accept 0-1 or a stray 0-100 percentage, then clamp.\n  let confidence = Number(raw.confidence);\n  if (!Number.isFinite(confidence)) confidence = 0.5;\n  if (confidence > 1 && confidence <= 100) confidence /= 100;\n  confidence = Math.min(1, Math.max(0, Math.round(confidence * 100) / 100));\n\n  let line = Math.trunc(Number(raw.line));\n  if (!Number.isFinite(line) || line < 0) line = 0;\n\n  const severity = oneOf(raw.severity, SEVERITIES, 'low');\n  const category = oneOf(raw.category, CATEGORIES, 'quality');\n\n  // A line the model invented cannot be commented on inline. Demote to a\n  // file-level note rather than discarding real signal - and let GitHub\n  // reject nothing, because we never send an invalid position.\n  const inlineable = line > 0 && (meta.validLines || []).includes(line);\n\n  findings.push({\n    category,\n    severity,\n    confidence,\n    line,\n    inlineable,\n    lineHallucinated: line > 0 && !inlineable,\n    title,\n    explanation,\n    suggestion: str(raw.suggestion, 1200),\n    cwe: /^CWE-\\d+$/i.test(str(raw.cwe, 20)) ? str(raw.cwe, 20).toUpperCase() : '',\n  });\n}\n\n// Risk level must be consistent with the findings actually returned.\nconst RANK = { none: 0, low: 1, medium: 2, high: 3, critical: 4 };\nconst SEV_TO_RISK = { nit: 'low', low: 'low', medium: 'medium', high: 'high', critical: 'critical' };\nlet riskLevel = oneOf(parsed.risk_level, RISKS, 'none');\nconst impliedRisk = findings.reduce(\n  (acc, f) => (RANK[SEV_TO_RISK[f.severity]] > RANK[acc] ? SEV_TO_RISK[f.severity] : acc),\n  'none',\n);\nif (RANK[impliedRisk] > RANK[riskLevel]) riskLevel = impliedRisk;\nif (findings.length === 0) riskLevel = 'none';\n\nreturn [{\n  json: {\n    ok: true,\n    stage: 'parsed',\n    error: '',\n    file: meta.path || str(parsed.file, 400),\n    language: meta.language || '',\n    status: meta.status || '',\n    additions: meta.additions || 0,\n    deletions: meta.deletions || 0,\n    truncated: !!meta.truncated,\n    validLines: meta.validLines || [],\n    summary: str(parsed.summary, 600),\n    riskLevel,\n    findings,\n    findingsRejected: rejected.length,\n    rejectionReasons: rejected,\n    usage,\n    finishReason,\n    provider: req.provider,\n    model: req.model,\n    latencyMs,\n  },\n}];\n"
+      },
+      "id": "6c18c03c-5e73-557f-ba9e-723b54347592",
+      "name": "Parse and Validate Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        240
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Gatekeeper Score and Format   (Code, run once for all items)\n * ---------------------------------------------------------------------------\n * Policy lives here, in deterministic code, NOT in the prompt. The model\n * proposes; this node disposes. Thresholds are environment variables so the\n * review posture can be tuned without touching the workflow graph.\n *\n * Pipeline:\n *   suppress by confidence/severity -> dedupe -> cap per file -> rank -> cap\n *   globally -> split into inline comments vs file-level notes -> render\n *   Markdown -> build the GitHub review payload -> emit metrics.\n *\n * Also builds `fallbackBody`: a summary-only payload used if GitHub rejects the\n * inline positions (HTTP 422), so a review is posted either way.\n */\n\nconst env = (k, d = '') => (($env && $env[k] != null ? String($env[k]) : '') || d);\nconst num = (k, d) => { const n = Number(env(k, String(d))); return Number.isFinite(n) ? n : d; };\nconst flag = (k, d) => ['true', '1', 'yes'].includes(env(k, d ? 'true' : 'false').toLowerCase());\n\nconst MIN_CONFIDENCE = num('REVIEW_MIN_CONFIDENCE', 0.65);\nconst NIT_MIN_CONFIDENCE = num('REVIEW_NIT_MIN_CONFIDENCE', 0.9);\nconst ALLOW_NITS = flag('REVIEW_ALLOW_NITS', false);\nconst MAX_INLINE = num('REVIEW_MAX_INLINE_COMMENTS', 20);\nconst MAX_PER_FILE = num('REVIEW_MAX_FINDINGS_PER_FILE', 6);\nconst BLOCKING = flag('REVIEW_BLOCKING', false);\nconst POST_WHEN_CLEAN = flag('REVIEW_POST_WHEN_CLEAN', true);\n\nconst ctx = $('Verify Signature and Route').first().json;\nconst filterItems = $('Filter Reviewable Files').all().map((i) => i.json);\nconst stats = (filterItems[0] && filterItems[0].stats) || { filesChanged: 0, filesReviewed: 0, filesSkipped: 0, skipped: [] };\nconst startedAt = ctx.receivedAt || Date.now();\n\nconst results = $input.all().map((i) => i.json).filter((r) => r && (r.ok !== undefined || r.reviewable === false));\nconst fileResults = results.filter((r) => r.ok === true);\nconst failedFiles = results.filter((r) => r.ok === false);\nconst nothingToReview = results.length === 0 || results.every((r) => r.reviewable === false);\n\nconst SEV_RANK = { critical: 5, high: 4, medium: 3, low: 2, nit: 1 };\nconst SEV_ICON = { critical: ':rotating_light:', high: ':red_circle:', medium: ':large_orange_diamond:', low: ':small_blue_diamond:', nit: ':speech_balloon:' };\nconst CAT_ICON = { security: ':lock:', bug: ':bug:', performance: ':zap:', quality: ':broom:', style: ':art:' };\n\n// --- 1. suppression ---------------------------------------------------------\nconst normaliseTitle = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();\n\nlet rawCount = 0;\nconst suppressed = [];\nconst kept = [];\n\nfor (const file of fileResults) {\n  const seen = new Set();\n  const perFile = [];\n\n  for (const f of file.findings) {\n    rawCount += 1;\n    const isNit = f.severity === 'nit' || f.category === 'style';\n    const threshold = isNit ? NIT_MIN_CONFIDENCE : MIN_CONFIDENCE;\n\n    if (isNit && !ALLOW_NITS) { suppressed.push({ file: file.file, title: f.title, why: 'nits_disabled' }); continue; }\n    if (f.confidence < threshold) { suppressed.push({ file: file.file, title: f.title, why: `confidence_${f.confidence}_below_${threshold}` }); continue; }\n\n    // Same root cause reported twice (common when a model restates a finding\n    // at the call site and the definition).\n    const key = `${normaliseTitle(f.title)}|${f.category}`;\n    if (seen.has(key)) { suppressed.push({ file: file.file, title: f.title, why: 'duplicate' }); continue; }\n    seen.add(key);\n\n    perFile.push({ ...f, path: file.file, language: file.language });\n  }\n\n  perFile.sort((a, b) => (SEV_RANK[b.severity] - SEV_RANK[a.severity]) || (b.confidence - a.confidence));\n  const overflow = perFile.slice(MAX_PER_FILE);\n  for (const f of overflow) suppressed.push({ file: file.file, title: f.title, why: 'per_file_cap' });\n  kept.push(...perFile.slice(0, MAX_PER_FILE));\n}\n\n// --- 2. global ranking and cap ---------------------------------------------\nkept.sort((a, b) => (SEV_RANK[b.severity] - SEV_RANK[a.severity])\n  || (b.confidence - a.confidence)\n  || a.path.localeCompare(b.path)\n  || (a.line - b.line));\n\nconst inlineCandidates = kept.filter((f) => f.inlineable);\nconst fileLevelNotes = kept.filter((f) => !f.inlineable);\nconst inline = inlineCandidates.slice(0, MAX_INLINE);\nfor (const f of inlineCandidates.slice(MAX_INLINE)) {\n  fileLevelNotes.push(f);\n  suppressed.push({ file: f.path, title: f.title, why: 'inline_cap_moved_to_summary' });\n}\n\n// --- 3. rendering -----------------------------------------------------------\nconst fence = (code, lang) => ['```' + (lang || ''), code, '```'].join('\\n');\nconst cweLink = (cwe) => (cwe ? ` ([${cwe}](https://cwe.mitre.org/data/definitions/${cwe.replace(/\\D/g, '')}.html))` : '');\nconst langTag = (language) => {\n  const map = { Python: 'python', JavaScript: 'javascript', 'JavaScript (React)': 'jsx', TypeScript: 'typescript', 'TypeScript (React)': 'tsx', Go: 'go', Ruby: 'ruby', Java: 'java', 'C#': 'csharp', 'C++': 'cpp', Rust: 'rust', PHP: 'php', SQL: 'sql', Shell: 'bash' };\n  return map[language] || '';\n};\n\n/** Body of a single inline review comment. */\nfunction renderInline(f) {\n  const out = [\n    `${SEV_ICON[f.severity]} **${f.severity.toUpperCase()} · ${f.category}** — ${f.title}${cweLink(f.cwe)}`,\n    '',\n    f.explanation,\n  ];\n  if (f.suggestion) {\n    out.push('', '<details><summary>Suggested change</summary>', '', fence(f.suggestion, langTag(f.language)), '</details>');\n  }\n  out.push('', `<sub>confidence ${Math.round(f.confidence * 100)}% · automated review, verify before applying</sub>`);\n  return out.join('\\n');\n}\n\n/** A finding that could not be anchored to a diff line. */\nfunction renderNote(f) {\n  const where = f.lineHallucinated\n    ? `${f.path} (model suggested line ${f.line}, which is not in this diff)`\n    : f.path;\n  const out = [\n    `<details><summary>${SEV_ICON[f.severity]} <b>${f.severity.toUpperCase()}</b> · <code>${where}</code> — ${f.title}</summary>`,\n    '',\n    f.explanation,\n  ];\n  if (f.suggestion) out.push('', fence(f.suggestion, langTag(f.language)));\n  out.push('', `<sub>confidence ${Math.round(f.confidence * 100)}%${cweLink(f.cwe)}</sub>`, '</details>');\n  return out.join('\\n');\n}\n\n// --- 4. summary body --------------------------------------------------------\nconst counts = { critical: 0, high: 0, medium: 0, low: 0, nit: 0 };\nconst catCounts = { security: 0, bug: 0, quality: 0, performance: 0, style: 0 };\nfor (const f of kept) { counts[f.severity] += 1; catCounts[f.category] += 1; }\n\nconst totalTokens = fileResults.reduce((a, r) => a + (r.usage.totalTokens || 0), 0);\nconst promptTokens = fileResults.reduce((a, r) => a + (r.usage.promptTokens || 0), 0);\nconst completionTokens = fileResults.reduce((a, r) => a + (r.usage.completionTokens || 0), 0);\nconst llmLatency = fileResults.reduce((a, r) => a + (r.latencyMs || 0), 0);\nconst provider = (fileResults[0] || failedFiles[0] || {}).provider || 'gemini';\nconst model = (fileResults[0] || failedFiles[0] || {}).model || '';\n\nconst blockers = kept.filter((f) => ['critical', 'high'].includes(f.severity)\n  && ['security', 'bug'].includes(f.category)\n  && f.confidence >= 0.8);\n\nconst verdict = nothingToReview\n  ? ':white_circle: No reviewable source changes'\n  : (counts.critical ? ':rotating_light: Critical issues found'\n    : (counts.high ? ':red_circle: High-severity issues found'\n      : (kept.length ? ':large_orange_diamond: Minor issues found'\n        : ':white_check_mark: No blocking issues found')));\n\nconst lines = [];\nlines.push('## :robot: Automated Code Review');\nlines.push('');\nlines.push(`**${verdict}**`);\nlines.push('');\nlines.push('| | |');\nlines.push('|---|---|');\nlines.push(`| Files reviewed | ${stats.filesReviewed} of ${stats.filesChanged} changed |`);\nlines.push(`| Findings surfaced | ${kept.length} (${rawCount} proposed, ${suppressed.length} filtered) |`);\nlines.push(`| Severity | ${counts.critical} critical · ${counts.high} high · ${counts.medium} medium · ${counts.low} low${ALLOW_NITS ? ` · ${counts.nit} nit` : ''} |`);\nlines.push(`| Category | ${catCounts.security} security · ${catCounts.bug} bug · ${catCounts.performance} perf · ${catCounts.quality} quality |`);\nlines.push(`| Model | \\`${provider}/${model}\\` · ${totalTokens.toLocaleString()} tokens |`);\nlines.push('');\n\nif (nothingToReview) {\n  lines.push('This pull request contains no files that warrant an automated review.');\n  lines.push('Lockfiles, build artifacts, binaries, generated code and pure deletions are filtered out before any model call is made.');\n} else if (blockers.length) {\n  lines.push(`> [!CAUTION]`);\n  lines.push(`> ${blockers.length} high-confidence security or correctness issue(s) should be resolved before merge.`);\n  lines.push('');\n}\n\nif (inline.length) {\n  lines.push(`:pushpin: **${inline.length} inline comment(s)** have been attached to the relevant lines.`);\n  lines.push('');\n}\n\nif (fileLevelNotes.length) {\n  lines.push('### Additional observations');\n  lines.push('');\n  lines.push(...fileLevelNotes.map(renderNote));\n  lines.push('');\n}\n\nif (fileResults.length) {\n  lines.push('<details><summary>Per-file summary</summary>');\n  lines.push('');\n  lines.push('| File | Risk | Findings | Summary |');\n  lines.push('|---|---|---|---|');\n  for (const r of fileResults) {\n    const n = kept.filter((f) => f.path === r.file).length;\n    const summary = (r.summary || '-').replace(/\\|/g, '\\|').slice(0, 180);\n    lines.push(`| \\`${r.file}\\`${r.truncated ? ' :scissors:' : ''} | ${r.riskLevel} | ${n} | ${summary} |`);\n  }\n  lines.push('');\n  lines.push('</details>');\n  lines.push('');\n}\n\nif (stats.skipped && stats.skipped.length) {\n  lines.push(`<details><summary>${stats.skipped.length} file(s) skipped by the deterministic filter</summary>`);\n  lines.push('');\n  lines.push('| File | Reason |');\n  lines.push('|---|---|');\n  for (const s of stats.skipped.slice(0, 40)) lines.push(`| \\`${s.path}\\` | ${s.reason} |`);\n  if (stats.skipped.length > 40) lines.push(`| … | ${stats.skipped.length - 40} more |`);\n  lines.push('');\n  lines.push('</details>');\n  lines.push('');\n}\n\nif (failedFiles.length) {\n  lines.push(`> [!WARNING]`);\n  lines.push(`> ${failedFiles.length} file(s) could not be analysed (${[...new Set(failedFiles.map((f) => f.stage))].join(', ')}). The review below is partial.`);\n  lines.push('');\n}\n\nlines.push('---');\nlines.push(`<sub>:gear: Generated by a self-hosted n8n workflow · ${provider}/${model} · ${(llmLatency / 1000).toFixed(1)}s of model time · execution \\`${ctx.executionId || 'n/a'}\\`<br>`);\nlines.push('Thresholds: confidence ≥ ' + MIN_CONFIDENCE + (ALLOW_NITS ? '' : ', nits suppressed') + `, max ${MAX_INLINE} inline comments. This is advisory tooling — a human still owns the merge.</sub>`);\n\nconst body = lines.join('\\n');\n\n// --- 5. GitHub payloads -----------------------------------------------------\n// GitHub hard-caps a review body at 65536 characters.\nconst clip = (s) => (s.length > 65000 ? `${s.slice(0, 64800)}\\n\\n<sub>…review truncated…</sub>` : s);\n\nconst event = (BLOCKING && blockers.length) ? 'REQUEST_CHANGES' : 'COMMENT';\n\nconst comments = inline.map((f) => ({\n  path: f.path,\n  line: f.line,\n  side: 'RIGHT',\n  body: renderInline(f),\n}));\n\nconst reviewPayload = {\n  commit_id: ctx.headSha,\n  event,\n  body: clip(body),\n  comments,\n};\n\n// Used by the 422 fallback branch: identical review, no inline positions.\nconst fallbackBody = clip([\n  body,\n  '',\n  '---',\n  '<sub>:information_source: Inline comments could not be attached (the diff positions were rejected by the GitHub API), so every finding is listed above.</sub>',\n  '',\n  ...(inline.length ? ['### Inline findings', '', ...inline.map(renderNote)] : []),\n].join('\\n'));\n\nconst shouldPost = kept.length > 0 || failedFiles.length > 0 || POST_WHEN_CLEAN;\n\n// --- 6. metrics -------------------------------------------------------------\nconst status = failedFiles.length === 0\n  ? 'ok'\n  : (fileResults.length === 0 ? 'failed' : 'degraded');\n\nreturn [{\n  json: {\n    // routing\n    shouldPost,\n    repoFullName: ctx.repoFullName,\n    owner: ctx.owner,\n    repo: ctx.repo,\n    prNumber: ctx.prNumber,\n\n    // github payloads\n    reviewPayload,\n    fallbackPayload: { event: 'COMMENT', body: fallbackBody },\n    fallbackBody,\n\n    // metrics row\n    metrics: {\n      repoFullName: ctx.repoFullName,\n      prNumber: ctx.prNumber,\n      prAction: ctx.action,\n      prAuthor: ctx.prAuthor,\n      headSha: ctx.headSha,\n      deliveryId: ctx.delivery,\n      filesChanged: stats.filesChanged,\n      filesReviewed: stats.filesReviewed,\n      filesSkipped: stats.filesSkipped,\n      findingsRaw: rawCount,\n      findingsPosted: kept.length,\n      findingsSuppressed: suppressed.length,\n      sevCritical: counts.critical,\n      sevHigh: counts.high,\n      sevMedium: counts.medium,\n      sevLow: counts.low,\n      sevNit: counts.nit,\n      catSecurity: catCounts.security,\n      catBug: catCounts.bug,\n      catQuality: catCounts.quality,\n      catPerformance: catCounts.performance,\n      reviewEvent: shouldPost ? event : 'SKIPPED',\n      llmProvider: provider,\n      llmModel: model,\n      llmCalls: fileResults.length + failedFiles.length,\n      llmErrors: failedFiles.length,\n      promptTokens,\n      completionTokens,\n      totalTokens,\n      llmLatencyMs: llmLatency,\n      totalLatencyMs: Math.max(0, Date.now() - startedAt),\n      status,\n      executionId: ctx.executionId,\n      details: {\n        suppressed: suppressed.slice(0, 50),\n        skipped: (stats.skipped || []).slice(0, 50),\n        failures: failedFiles.map((f) => ({ file: f.file, stage: f.stage, error: f.error })),\n        thresholds: { MIN_CONFIDENCE, NIT_MIN_CONFIDENCE, ALLOW_NITS, MAX_INLINE, MAX_PER_FILE, BLOCKING },\n        hallucinatedLines: kept.filter((f) => f.lineHallucinated).length,\n      },\n    },\n  },\n}];\n"
+      },
+      "id": "69ccbceb-66ba-5ea6-a860-e5afea7bd780",
+      "name": "Gatekeeper Score and Format",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        600,
+        -120
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cond-post",
+              "leftValue": "={{ $json.shouldPost }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "83c59cfd-d8ba-5fd2-8244-833022703cd4",
+      "name": "Should Post Review",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        820,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.github.com/repos/{{ $json.repoFullName }}/pulls/{{ $json.prNumber }}/reviews",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.GITHUB_TOKEN }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-autonomous-pr-reviewer"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.reviewPayload) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "be80786f-6a55-5ea5-aeb8-0b7514e2ed91",
+      "name": "GitHub Post Review",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        -220
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "notes": "Error output -> summary-only fallback (GitHub 422s on stale diff positions)."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.github.com/repos/{{ $('Gatekeeper Score and Format').first().json.repoFullName }}/pulls/{{ $('Gatekeeper Score and Format').first().json.prNumber }}/reviews",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.GITHUB_TOKEN }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/vnd.github+json"
+            },
+            {
+              "name": "X-GitHub-Api-Version",
+              "value": "2022-11-28"
+            },
+            {
+              "name": "User-Agent",
+              "value": "n8n-autonomous-pr-reviewer"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Gatekeeper Score and Format').first().json.fallbackPayload) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "129fa476-b887-5ce7-b354-c76c793a0a0f",
+      "name": "GitHub Post Summary Fallback",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        -40
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Build Metrics Row   (Code, run once for all items)\n * ---------------------------------------------------------------------------\n * Flattens the gatekeeper metrics into an ordered parameter array for a\n * parameterised INSERT. Values are never interpolated into SQL text, so a\n * repository or branch name containing a quote cannot break the statement.\n *\n * Reached from BOTH the success and the 422-fallback branch of the review POST,\n * so it must infer the outcome rather than assume it.\n */\n\nconst gate = $('Gatekeeper Score and Format').first().json;\nconst m = gate.metrics;\n\n// $json here is whatever the POST branch produced: a GitHub review object on\n// success, or an n8n error envelope if even the fallback failed.\nconst resp = $json || {};\nconst postedOk = !!(resp.id && resp.html_url);\nconst postAttempted = gate.shouldPost;\n\nlet status = m.status;\nif (postAttempted && !postedOk) status = status === 'ok' ? 'post_failed' : `${status}+post_failed`;\n\nconst values = [\n  m.repoFullName,            // $1\n  m.prNumber,                // $2\n  m.prAction,                // $3\n  m.prAuthor,                // $4\n  m.headSha,                 // $5\n  m.deliveryId,              // $6\n  m.filesChanged,            // $7\n  m.filesReviewed,           // $8\n  m.filesSkipped,            // $9\n  m.findingsRaw,             // $10\n  m.findingsPosted,          // $11\n  m.findingsSuppressed,      // $12\n  m.sevCritical,             // $13\n  m.sevHigh,                 // $14\n  m.sevMedium,               // $15\n  m.sevLow,                  // $16\n  m.sevNit,                  // $17\n  m.catSecurity,             // $18\n  m.catBug,                  // $19\n  m.catQuality,              // $20\n  m.catPerformance,          // $21\n  m.reviewEvent,             // $22\n  m.llmProvider,             // $23\n  m.llmModel,                // $24\n  m.llmCalls,                // $25\n  m.llmErrors,               // $26\n  m.promptTokens,            // $27\n  m.completionTokens,        // $28\n  m.totalTokens,             // $29\n  m.llmLatencyMs,            // $30\n  m.totalLatencyMs,          // $31\n  status,                    // $32\n  postedOk,                  // $33\n  postedOk ? resp.html_url : '',   // $34\n  String(m.executionId || ''),     // $35\n  JSON.stringify({ ...m.details, postError: postedOk ? null : (resp.error || null) }), // $36\n];\n\nreturn [{ json: { values, postedOk, status, reviewUrl: postedOk ? resp.html_url : '', summary: `${m.repoFullName}#${m.prNumber} ${status} ${m.findingsPosted} finding(s) ${m.totalTokens} tokens` } }];\n"
+      },
+      "id": "79e05a32-f6bd-5770-a098-c49dea9cf1cf",
+      "name": "Build Metrics Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        -120
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO review.pr_reviews (\n  repo_full_name, pr_number, pr_action, pr_author, head_sha, delivery_id,\n  files_changed, files_reviewed, files_skipped,\n  findings_raw, findings_posted, findings_suppressed,\n  sev_critical, sev_high, sev_medium, sev_low, sev_nit,\n  cat_security, cat_bug, cat_quality, cat_performance,\n  review_event, llm_provider, llm_model, llm_calls, llm_errors,\n  prompt_tokens, completion_tokens, total_tokens, llm_latency_ms,\n  total_latency_ms, status, posted, review_url, n8n_execution_id, details\n) VALUES (\n  $1, $2, $3, $4, $5, $6,\n  $7, $8, $9,\n  $10, $11, $12,\n  $13, $14, $15, $16, $17,\n  $18, $19, $20, $21,\n  $22, $23, $24, $25, $26,\n  $27, $28, $29, $30,\n  $31, $32, $33, $34, $35, $36::jsonb\n)\nON CONFLICT (delivery_id) WHERE delivery_id IS NOT NULL\nDO UPDATE SET\n  created_at      = now(),\n  findings_posted = EXCLUDED.findings_posted,\n  total_tokens    = EXCLUDED.total_tokens,\n  status          = EXCLUDED.status,\n  posted          = EXCLUDED.posted,\n  review_url      = EXCLUDED.review_url,\n  details         = EXCLUDED.details\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ $json.values }}"
+        }
+      },
+      "id": "58111a39-6286-5031-9c91-9f01d4d82b21",
+      "name": "Postgres Log Metrics",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1760,
+        -120
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "prr-postgres-metrics",
+          "name": "Postgres - PR Reviewer Metrics"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "content": "## 1 · Secure ingress\n\n**GitHub Webhook** runs with `rawBody` so the exact signed bytes survive.\n**Verify Signature and Route** recomputes `HMAC-SHA256(secret, rawBody)` with\nWebCrypto and compares in constant time, then applies deterministic gates:\naction allow-list, repo allow-list, draft/bot policy, PR still open.\n\nA reply goes back inside GitHub's 10 second budget (`202`), or `401` on a bad\nsignature, before any slow work begins.",
+        "height": 240,
+        "width": 700,
+        "color": 4
+      },
+      "id": "30674a4f-fd70-51af-a36a-57620b8692d6",
+      "name": "Note Ingress",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1280,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2 · Deterministic filter\n\nBefore a single token is spent, **Filter Reviewable Files** drops lockfiles,\nminified bundles, binaries, vendored/build paths, deletions and oversized\nchanges, then ranks the survivors by risk and caps the batch.\n\nIt also rebuilds NEW-file line numbers from each hunk header, producing the\n`validLines` set. Commenting on a line outside that set is a hard HTTP 422 from\nGitHub, so this is what makes inline review work at all.",
+        "height": 240,
+        "width": 620,
+        "color": 5
+      },
+      "id": "59226306-d53b-5d25-bcb0-0b9e211b5041",
+      "name": "Note Filter",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -400,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3 · The model, boxed in\n\nOne file per iteration. **Build LLM Request** targets Gemini *or* Groq from\n`$env.LLM_PROVIDER` — URL, headers and body are all data, so the HTTP node is\nprovider-agnostic and swapping vendors is a `.env` edit.\n\nStructured output is enforced at the API layer (Gemini `responseSchema`, Groq\n`json_schema`/`json_object`) **and** re-validated locally in\n**Parse and Validate Review**, which coerces, clamps and discards anything that\ndoes not match the contract. Never trust generated JSON.",
+        "height": 260,
+        "width": 680,
+        "color": 3
+      },
+      "id": "a7eebb09-cc3e-5531-abac-b3d9feb78e11",
+      "name": "Note LLM",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        540,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 4 · Policy in code, not in the prompt\n\n**Gatekeeper Score and Format** is where the product decisions live, in\ndeterministic JavaScript tuned by environment variables:\n\n* discard anything below `REVIEW_MIN_CONFIDENCE`; nits need a higher bar\n* deduplicate the same root cause reported twice\n* cap findings per file and inline comments per review\n* findings pinned to a hallucinated line are demoted to file-level notes\n  rather than being thrown away — or rejected by GitHub\n* decide `COMMENT` vs `REQUEST_CHANGES`\n\nIf GitHub still rejects the inline positions, the error output posts the same\nreview as a summary. Metrics land in Postgres on every path.",
+        "height": 320,
+        "width": 760,
+        "color": 6
+      },
+      "id": "e064f07d-0ea6-5631-ae08-b9b54822ab94",
+      "name": "Note Gatekeeper",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        540,
+        -480
+      ]
+    }
+  ],
+  "connections": {
+    "GitHub Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify Signature and Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify Signature and Route": {
+      "main": [
+        [
+          {
+            "node": "Is Reviewable Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Reviewable Event": {
+      "main": [
+        [
+          {
+            "node": "Respond 202 Accepted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Not Processed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 202 Accepted": {
+      "main": [
+        [
+          {
+            "node": "GitHub Fetch PR Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub Fetch PR Files": {
+      "main": [
+        [
+          {
+            "node": "Filter Reviewable Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Reviewable Files": {
+      "main": [
+        [
+          {
+            "node": "Any Files To Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Files To Review": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Files",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Gatekeeper Score and Format",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop Over Files": {
+      "main": [
+        [
+          {
+            "node": "Gatekeeper Score and Format",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build LLM Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build LLM Request": {
+      "main": [
+        [
+          {
+            "node": "LLM Review File",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM Review File": {
+      "main": [
+        [
+          {
+            "node": "Parse and Validate Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse and Validate Review": {
+      "main": [
+        [
+          {
+            "node": "Loop Over Files",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gatekeeper Score and Format": {
+      "main": [
+        [
+          {
+            "node": "Should Post Review",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Post Review": {
+      "main": [
+        [
+          {
+            "node": "GitHub Post Review",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Metrics Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub Post Review": {
+      "main": [
+        [
+          {
+            "node": "Build Metrics Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "GitHub Post Summary Fallback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GitHub Post Summary Fallback": {
+      "main": [
+        [
+          {
+            "node": "Build Metrics Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Metrics Row": {
+      "main": [
+        [
+          {
+            "node": "Postgres Log Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveExecutionProgress": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "executionTimeout": 3600,
+    "timezone": "UTC"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "versionId": "861851cb-fa2e-5879-9208-c07ce48a0035"
+}

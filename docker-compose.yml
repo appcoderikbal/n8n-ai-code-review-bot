@@ -1,0 +1,217 @@
+# =============================================================================
+#  Autonomous GitHub PR & Code-Quality Reviewer
+#  Self-hosted n8n (Community Edition) + Postgres. 100% free, no paid tiers.
+#
+#  Quick start
+#    cp .env.example .env     # then edit it
+#    docker compose up -d
+#    docker compose --profile tunnel up -d        # public https URL for GitHub
+#    docker compose --profile import run --rm n8n-import
+#
+#  Profiles
+#    (default)  postgres + n8n
+#    tunnel     + cloudflared quick tunnel (free public https endpoint)
+#    import     one-shot workflow importer (./workflows/*.json -> n8n)
+# =============================================================================
+name: pr-reviewer
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---------------------------------------------------------------------------
+  # Postgres 17: n8n flags 16 and below as compatibility-only support.
+  # n8n state AND the review metrics schema live here.
+  # One engine, two schemas -> one container to run, back up and monitor.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:17-alpine
+    container_name: prr-postgres
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-n8n}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-n8n}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      # Runs ONLY on an empty data volume (first boot). Re-apply manually after
+      # schema changes:
+      #   docker compose exec -T postgres psql -U n8n -d n8n < db/init/01_schema.sql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      # Loopback only - never expose Postgres to the internet.
+      - "127.0.0.1:${POSTGRES_PUBLIC_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-n8n} -d ${POSTGRES_DB:-n8n}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks: [prr]
+
+  # ---------------------------------------------------------------------------
+  # n8n editor + webhook listener (single process, Community Edition).
+  # ---------------------------------------------------------------------------
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:${N8N_IMAGE_TAG:-latest}
+    container_name: prr-n8n
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${N8N_PUBLIC_PORT:-5678}:5678"
+    environment:
+      # ---- persistence ------------------------------------------------------
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: ${POSTGRES_HOST:-postgres}
+      DB_POSTGRESDB_PORT: ${POSTGRES_PORT:-5432}
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB:-n8n}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER:-n8n}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_POSTGRESDB_SCHEMA: public
+
+      # ---- identity / networking -------------------------------------------
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?N8N_ENCRYPTION_KEY is required}
+      N8N_HOST: ${N8N_HOST:-localhost}
+      N8N_PORT: 5678
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
+      WEBHOOK_URL: ${WEBHOOK_URL:-http://localhost:5678/}
+      N8N_EDITOR_BASE_URL: ${WEBHOOK_URL:-http://localhost:5678/}
+      N8N_SECURE_COOKIE: ${N8N_SECURE_COOKIE:-false}
+      # n8n 1.x+ dropped N8N_BASIC_AUTH_* in favour of built-in user management:
+      # the first visit to the editor prompts you to create an owner account.
+      GENERIC_TIMEZONE: ${GENERIC_TIMEZONE:-UTC}
+      TZ: ${TZ:-UTC}
+
+      # ---- runtime behaviour ------------------------------------------------
+      # Task runners sandbox Code-node execution (recommended, future default).
+      N8N_RUNNERS_ENABLED: "true"
+      # Code nodes and expressions must be able to read $env.* - that is how the
+      # workflow stays free of hardcoded secrets.
+      N8N_BLOCK_ENV_ACCESS_IN_NODE: "false"
+      # Only crypto is allow-listed for require(). The webhook verifier also has
+      # a WebCrypto fallback, so this is belt-and-braces.
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+      N8N_PAYLOAD_SIZE_MAX: "32"
+      N8N_DEFAULT_BINARY_DATA_MODE: filesystem
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
+      N8N_TEMPLATES_ENABLED: "false"
+      N8N_HIRING_BANNER_ENABLED: "false"
+      N8N_LOG_LEVEL: ${N8N_LOG_LEVEL:-info}
+
+      # ---- execution retention (keeps the DB bounded) -----------------------
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: all
+      EXECUTIONS_DATA_SAVE_ON_ERROR: all
+      EXECUTIONS_DATA_SAVE_ON_PROGRESS: "true"
+      EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "true"
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "336"
+      EXECUTIONS_DATA_PRUNE_MAX_COUNT: "5000"
+      # Gemini free-tier calls can take minutes; a PR of N files needs room.
+      EXECUTIONS_TIMEOUT: "3600"
+      EXECUTIONS_TIMEOUT_MAX: "7200"
+
+      # ---- application secrets, consumed via $env.* inside the workflow -----
+      GITHUB_TOKEN: ${GITHUB_TOKEN}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET}
+      GITHUB_ALLOWED_REPOS: ${GITHUB_ALLOWED_REPOS:-}
+      REVIEW_DRAFT_PRS: ${REVIEW_DRAFT_PRS:-false}
+      REVIEW_BOT_PRS: ${REVIEW_BOT_PRS:-false}
+
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.8-flash}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-4096}
+      LLM_THROTTLE_MS: ${LLM_THROTTLE_MS:-4500}
+
+      REVIEW_MIN_CONFIDENCE: ${REVIEW_MIN_CONFIDENCE:-0.65}
+      REVIEW_NIT_MIN_CONFIDENCE: ${REVIEW_NIT_MIN_CONFIDENCE:-0.9}
+      REVIEW_ALLOW_NITS: ${REVIEW_ALLOW_NITS:-false}
+      REVIEW_MAX_INLINE_COMMENTS: ${REVIEW_MAX_INLINE_COMMENTS:-20}
+      REVIEW_MAX_FINDINGS_PER_FILE: ${REVIEW_MAX_FINDINGS_PER_FILE:-6}
+      REVIEW_MAX_FILES: ${REVIEW_MAX_FILES:-25}
+      REVIEW_MAX_PATCH_CHARS: ${REVIEW_MAX_PATCH_CHARS:-24000}
+      REVIEW_BLOCKING: ${REVIEW_BLOCKING:-false}
+      REVIEW_POST_WHEN_CLEAN: ${REVIEW_POST_WHEN_CLEAN:-true}
+
+      ALERT_CHANNEL: ${ALERT_CHANNEL:-telegram}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+      - ./backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    networks: [prr]
+
+  # ---------------------------------------------------------------------------
+  # Free public HTTPS endpoint for GitHub webhooks (no Cloudflare account).
+  #   docker compose --profile tunnel up -d cloudflared
+  #   docker compose logs cloudflared | grep trycloudflare.com
+  # Copy that URL into WEBHOOK_URL + N8N_HOST in .env, then:
+  #   docker compose up -d --force-recreate n8n
+  # ---------------------------------------------------------------------------
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: prr-tunnel
+    restart: unless-stopped
+    logging: *default-logging
+    profiles: ["tunnel"]
+    depends_on: [n8n]
+    command: tunnel --no-autoupdate --url http://n8n:5678
+    networks: [prr]
+
+  # ---------------------------------------------------------------------------
+  # One-shot importer: loads ./workflows/*.json into the n8n database.
+  #   docker compose --profile import run --rm n8n-import
+  # Workflows import DEACTIVATED. Open the editor, attach the Postgres/SMTP
+  # credentials, then toggle Active.
+  # ---------------------------------------------------------------------------
+  n8n-import:
+    image: docker.n8n.io/n8nio/n8n:${N8N_IMAGE_TAG:-latest}
+    container_name: prr-import
+    profiles: ["import"]
+    user: node
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: ${POSTGRES_HOST:-postgres}
+      DB_POSTGRESDB_PORT: ${POSTGRES_PORT:-5432}
+      DB_POSTGRESDB_DATABASE: ${POSTGRES_DB:-n8n}
+      DB_POSTGRESDB_USER: ${POSTGRES_USER:-n8n}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./workflows:/workflows:ro
+    entrypoint: ["n8n"]
+    command: ["import:workflow", "--separate", "--input=/workflows"]
+    networks: [prr]
+
+volumes:
+  postgres_data:
+    name: prr_postgres_data
+  n8n_data:
+    name: prr_n8n_data
+
+networks:
+  prr:
+    name: prr_net
+    driver: bridge

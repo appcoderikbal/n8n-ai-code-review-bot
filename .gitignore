@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+backups/*
+!backups/.gitkeep
+*.log
+__pycache__/
+.DS_Store
+node_modules/
+
+# scratch / build staging
+build-tmp/
+.n8n/
+*.tmp

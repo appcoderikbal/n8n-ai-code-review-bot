@@ -1,0 +1,291 @@
+{
+  "name": "02 - Global Error Handler",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "c488d37f-dde0-52c4-9cbb-84461b32061b",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -600,
+        300
+      ],
+      "notes": "Fires for every workflow that names this one under Settings > Error workflow."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "/**\n * NODE: Format Alert   (Code, run once for all items) - ERROR HANDLER WORKFLOW\n * ---------------------------------------------------------------------------\n * The Error Trigger fires for ANY workflow that names this one as its error\n * workflow, so this node must be defensive about shape. n8n emits two variants:\n *   - execution failure : { execution: {...}, workflow: {...} }\n *   - trigger failure   : { trigger:   {...}, workflow: {...} }\n *\n * Produces one item carrying every channel representation (Telegram HTML,\n * email HTML, plain text) plus a stable fingerprint for grouping.\n */\n\nconst env = (k, d = '') => (($env && $env[k] != null ? String($env[k]) : '') || d);\n\nconst data = $json || {};\nconst wf = data.workflow || {};\nconst exec = data.execution || data.trigger || {};\nconst err = exec.error || data.error || {};\n\nconst channel = env('ALERT_CHANNEL', 'telegram').toLowerCase();\nconst now = new Date().toISOString().replace('T', ' ').slice(0, 19);\n\nconst workflowName = wf.name || 'unknown workflow';\nconst workflowId = wf.id || '';\nconst executionId = exec.id || '';\nconst executionUrl = exec.url || '';\nconst mode = exec.mode || 'unknown';\nconst lastNode = exec.lastNodeExecuted || err.node || 'unknown';\nconst retryOf = exec.retryOf || '';\n\nconst errorName = err.name || err.errorName || 'Error';\nconst errorMessage = String(err.message || err.description || 'No message provided');\nconst errorDescription = String(err.description || '');\nconst stack = String(err.stack || '').split('\\n').slice(0, 12).join('\\n');\n\n// Group identical recurring failures without needing a hash function.\nconst fingerprint = [workflowName, lastNode, errorName, errorMessage.slice(0, 80)]\n  .join('|').toLowerCase().replace(/[^a-z0-9|]+/g, '-').slice(0, 200);\n\nconst esc = (s) => String(s)\n  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst trim = (s, n) => (s.length > n ? `${s.slice(0, n)}\\n...[truncated]` : s);\n\nconst subject = `[n8n] ${workflowName} failed at \"${lastNode}\"`;\n\n// Telegram: parse_mode=HTML supports only b/i/u/s/a/code/pre. 4096 char cap.\nconst telegramText = trim([\n  `\\u{1F6A8} <b>n8n workflow failure</b>`,\n  '',\n  `<b>Workflow:</b> ${esc(workflowName)}`,\n  `<b>Failed node:</b> <code>${esc(lastNode)}</code>`,\n  `<b>Error:</b> ${esc(errorName)}`,\n  `<b>Execution:</b> <code>${esc(executionId)}</code> (${esc(mode)})`,\n  retryOf ? `<b>Retry of:</b> <code>${esc(retryOf)}</code>` : '',\n  `<b>Time:</b> ${now} UTC`,\n  '',\n  `<b>Message</b>`,\n  `<pre>${esc(trim(errorMessage, 700))}</pre>`,\n  stack ? `<b>Stack</b>\\n<pre>${esc(trim(stack, 1500))}</pre>` : '',\n  executionUrl ? `<a href=\"${esc(executionUrl)}\">Open execution in n8n</a>` : '',\n].filter(Boolean).join('\\n'), 4000);\n\nconst emailHtml = [\n  '<div style=\"font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.55;color:#111\">',\n  '<h2 style=\"margin:0 0 4px;font-family:system-ui,-apple-system,sans-serif\">&#128680; n8n workflow failure</h2>',\n  `<p style=\"margin:0 0 16px;color:#666\">${now} UTC</p>`,\n  '<table cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;border:1px solid #e1e4e8;width:100%;max-width:760px\">',\n  `<tr style=\"background:#f6f8fa\"><td><b>Workflow</b></td><td>${esc(workflowName)} <code>${esc(workflowId)}</code></td></tr>`,\n  `<tr><td><b>Failed node</b></td><td><code>${esc(lastNode)}</code></td></tr>`,\n  `<tr style=\"background:#f6f8fa\"><td><b>Error</b></td><td>${esc(errorName)}</td></tr>`,\n  `<tr><td><b>Execution</b></td><td><code>${esc(executionId)}</code> (${esc(mode)})${retryOf ? ` &mdash; retry of <code>${esc(retryOf)}</code>` : ''}</td></tr>`,\n  '</table>',\n  '<h3 style=\"font-family:system-ui,sans-serif\">Message</h3>',\n  `<pre style=\"background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:12px;white-space:pre-wrap\">${esc(trim(errorMessage, 2000))}</pre>`,\n  errorDescription ? `<p>${esc(trim(errorDescription, 800))}</p>` : '',\n  stack ? `<h3 style=\"font-family:system-ui,sans-serif\">Stack trace</h3><pre style=\"background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;padding:12px;overflow:auto;white-space:pre-wrap\">${esc(trim(stack, 4000))}</pre>` : '',\n  executionUrl ? `<p><a href=\"${esc(executionUrl)}\" style=\"background:#2da44e;color:#fff;padding:9px 16px;border-radius:6px;text-decoration:none;display:inline-block\">Open execution in n8n</a></p>` : '',\n  '</div>',\n].filter(Boolean).join('\\n');\n\nconst plainText = [\n  `n8n workflow failure (${now} UTC)`,\n  `Workflow:    ${workflowName} ${workflowId}`,\n  `Failed node: ${lastNode}`,\n  `Error:       ${errorName}: ${trim(errorMessage, 500)}`,\n  `Execution:   ${executionId} (${mode})`,\n  executionUrl ? `Link:        ${executionUrl}` : '',\n  '',\n  stack,\n].filter(Boolean).join('\\n');\n\nreturn [{\n  json: {\n    // routing\n    sendTelegram: ['telegram', 'both'].includes(channel) && !!env('TELEGRAM_BOT_TOKEN'),\n    sendEmail: ['email', 'both'].includes(channel) && !!env('ALERT_EMAIL_TO'),\n    channel,\n\n    // rendered payloads\n    subject,\n    telegramText,\n    emailHtml,\n    plainText,\n\n    // structured fields for review.error_log\n    workflowId,\n    workflowName,\n    executionId: String(executionId),\n    executionUrl,\n    mode,\n    lastNode,\n    errorName,\n    errorMessage: trim(errorMessage, 4000),\n    errorDescription: trim(errorDescription, 2000),\n    stack,\n    retryOf: String(retryOf || ''),\n    fingerprint,\n    raw: JSON.stringify(data).slice(0, 20000),\n  },\n}];\n"
+      },
+      "id": "e4ac77fe-b6d8-5956-9301-06c478aa5e78",
+      "name": "Format Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -380,
+        300
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cond-telegram",
+              "leftValue": "={{ $json.sendTelegram }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "3a0f5a4b-3dfa-5360-8710-f64417708d8f",
+      "name": "Telegram Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -140,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cond-email",
+              "leftValue": "={{ $json.sendEmail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "afcc3427-12f7-5c0d-a556-788a64407523",
+      "name": "Email Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -140,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: $json.telegramText, parse_mode: 'HTML', disable_web_page_preview: true }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "e3b51831-773f-5071-a964-2f4edfe4b2c2",
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        120,
+        60
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $env.ALERT_EMAIL_FROM }}",
+        "toEmail": "={{ $env.ALERT_EMAIL_TO }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "html",
+        "html": "={{ $json.emailHtml }}",
+        "options": {}
+      },
+      "id": "bc3bacd9-b512-5c4a-a31d-e967f6c6d314",
+      "name": "Send Email Alert",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        120,
+        460
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true,
+      "disabled": true,
+      "notes": "Disabled by default. Create an SMTP credential, attach it, then enable."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Ordered parameters for the review.error_log INSERT.\nconst e = $json;\nreturn [{ json: { values: [\n  e.workflowId, e.workflowName, e.executionId, e.executionUrl, e.mode,\n  e.lastNode, e.errorName, e.errorMessage, e.errorDescription, e.stack,\n  e.retryOf, e.fingerprint, e.channel, e.raw,\n] } }];\n"
+      },
+      "id": "b48d4b43-21ed-5ea9-bf5b-9638148a5d27",
+      "name": "Build Error Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -140,
+        740
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO review.error_log (\n  workflow_id, workflow_name, execution_id, execution_url, execution_mode,\n  last_node, error_name, error_message, error_description, stack_trace,\n  retry_of, fingerprint, alert_channel, raw\n) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb)\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ $json.values }}"
+        }
+      },
+      "id": "866bcbc3-3e7f-548f-b9c1-39e1e55a2d74",
+      "name": "Postgres Log Error",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        120,
+        740
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "prr-postgres-metrics",
+          "name": "Postgres - PR Reviewer Metrics"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "content": "## Global Error Handler\n\nAttach it once per workflow: **Workflow menu → Settings → Error workflow →\n`02 - Global Error Handler`**. It then fires on any unhandled failure, on a\nfailed trigger, and on a failed manual run.\n\n**Format Alert** normalises the two payload shapes n8n emits (`execution` vs\n`trigger`), escapes everything for HTML, truncates the stack to 12 frames and\nTelegram's text to its 4096-character ceiling, and derives a `fingerprint` so\nrepeat failures group cleanly.\n\nFan-out is intentional and independent:\n\n| Branch | Enabled by | Notes |\n|---|---|---|\n| Telegram | `ALERT_CHANNEL` + `TELEGRAM_BOT_TOKEN` | plain HTTP, no credential object |\n| Email | `ALERT_CHANNEL` + `ALERT_EMAIL_TO` | needs an SMTP credential |\n| Postgres | always | `review.error_log`, for trend analysis |\n\nEvery delivery node is `onError: continueRegularOutput` — a dead SMTP server\nmust not take down the alerter itself. Silence is the one failure mode an error\nhandler cannot have.",
+        "height": 380,
+        "width": 900,
+        "color": 3
+      },
+      "id": "7637abf6-387c-5d3b-9870-5d5cb1a298a9",
+      "name": "Note Error Handler",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -640,
+        -140
+      ]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Alert": {
+      "main": [
+        [
+          {
+            "node": "Telegram Enabled",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Email Enabled",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Build Error Row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Enabled": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Enabled": {
+      "main": [
+        [
+          {
+            "node": "Send Email Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Error Row": {
+      "main": [
+        [
+          {
+            "node": "Postgres Log Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "executionTimeout": 120,
+    "timezone": "UTC"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "versionId": "bf1d004f-82cf-5085-96cd-fbbe6229f6df"
+}

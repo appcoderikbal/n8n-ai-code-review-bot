@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FileReviewResult",
+  "description": "Strict contract for a single-file automated code review. Every property is required and additionalProperties is false; the builder strips the keywords Gemini's OpenAPI subset does not accept before sending it as responseSchema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "file",
+    "summary",
+    "risk_level",
+    "findings"
+  ],
+  "properties": {
+    "file": {
+      "type": "string",
+      "description": "Repository-relative path of the reviewed file, echoed exactly as provided."
+    },
+    "summary": {
+      "type": "string",
+      "description": "One or two plain-text sentences describing what the diff does and its overall risk."
+    },
+    "risk_level": {
+      "type": "string",
+      "description": "Overall risk of this file after the change. Must be 'none' only when findings is empty.",
+      "enum": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "description": "Zero to eight findings, ranked by severity then confidence. An empty array is a valid clean review.",
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "category",
+          "severity",
+          "confidence",
+          "line",
+          "title",
+          "explanation",
+          "suggestion",
+          "cwe"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "Primary classification of the finding.",
+            "enum": [
+              "security",
+              "bug",
+              "quality",
+              "performance",
+              "style"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "description": "Impact if the issue reaches production.",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low",
+              "nit"
+            ]
+          },
+          "confidence": {
+            "type": "number",
+            "description": "Calibrated certainty from 0 to 1. The gatekeeper discards anything below the configured threshold.",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "line": {
+            "type": "integer",
+            "description": "Line number in the NEW file, taken from an annotated added (+) line. Use 0 for a file-level note.",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string",
+            "description": "Specific, imperative headline of at most 80 characters.",
+            "maxLength": 120
+          },
+          "explanation": {
+            "type": "string",
+            "description": "Two to four sentences: failure mechanism, concrete trigger, impact."
+          },
+          "suggestion": {
+            "type": "string",
+            "description": "Replacement code only, with no fences or diff markers. Empty string when no concrete fix is available."
+          },
+          "cwe": {
+            "type": "string",
+            "description": "CWE identifier such as CWE-89 for security findings, otherwise an empty string."
+          }
+        }
+      }
+    }
+  }
+}
